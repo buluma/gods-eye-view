@@ -4320,12 +4320,9 @@
   "Updated {age}": "Uppdaterad {age}",
   "Last growth time": "Senaste tillväxt",
   "last growth {age} ago": "senaste tillväxt för {age} sedan",
-  "Last 6 hours": "Senaste 6 timmarna",
-  "6–24 hours": "6–24 timmar",
-  "1–3 days": "1–3 dagar",
-  "Older or unknown": "Äldre eller okänt",
-  "Colour shows the age of each area.": "Färgen visar åldern på varje område.",
-  "Age counts from WFIGS mapping time, else the record's last edit. Perimeters simplified to ~100 m.": "Åldern räknas från WFIGS kartläggning, annars från postens senaste ändring. Brandgränser förenklade till ~100 m.",
+  "Burned area": "Bränd yta",
+  "Select fire {name}": "Välj branden {name}",
+  "Last growth counts from WFIGS mapping time, else the record's last edit. Perimeters simplified to ~100 m.": "Senaste tillväxt räknas från WFIGS kartläggning, annars från postens senaste ändring. Brandgränser förenklade till ~100 m.",
   "Voice and search controls": "Röst- och sökkontroller",
   "Unlimited": "Obegränsad",
   "Frame rate": "Bildfrekvens",
@@ -4729,5 +4726,7 @@
   "{n} more in range, farther out": "{n} till inom räckvidd, längre bort",
   "Show {layer} rows": "Visa rader för {layer}",
   "Hide {layer} rows": "Dölj rader för {layer}",
-  "Near {item}": "Nära {item}"
+  "Near {item}": "Nära {item}",
+  "All airlines and types": "Alla flygbolag och typer",
+  "Only {codes}": "Endast {codes}"
 }
