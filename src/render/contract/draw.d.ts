@@ -92,6 +92,16 @@ export interface RecedeSpec {
   globeViewBlendEndM?: number;
   /** The radius of the sphere the limb is measured on, metres [6,378,137]. */
   earthRadiusM?: number;
+  /**
+   * Eye height from which icons shrink, metres [Infinity: never]. Above it
+   * they draw at `(shrinkFromM / height)^shrinkPower` of their scale, never
+   * under `shrinkFloor`, worked out every frame.
+   */
+  shrinkFromM?: number;
+  /** How fast icons shrink with height [0]. */
+  shrinkPower?: number;
+  /** The least an icon shrinks to [1]. */
+  shrinkFloor?: number;
 }
 
 /** Options of a whole set; the mutable ones can change later through `setOptions`. */
@@ -103,6 +113,10 @@ export interface SetSpec {
   id: string;
   /** Hide items beyond the ellipsoid's horizon, for sets drawn without depth test. */
   horizonCull?: boolean;
+  /** GPU icons outside the Earth-bound fleet: bound the current row positions in both
+   * render and pick passes. Supply the maximum reach of a drawn or pickable icon from
+   * its anchor in CSS pixels. Omitted for surface sets. */
+  positionBoundsPaddingPx?: number;
   /** `cluster`: screen-space clustering (icons only; see `ClusterSpec`). */
   cluster?: ClusterSpec | null;
   /**
@@ -169,6 +183,13 @@ export interface SetSpec {
       }
     | { kind: 'scene' };
   show?: boolean;
+  /**
+   * Whole-set opacity multiplier in `[0, 1]` (default `1`). Updated live via
+   * `setOptions({ alpha })` without rebuilding geometry — GPU icon sets apply
+   * it through a uniform (`u_setAlpha`); billboards, points, shapes and lines
+   * apply it in place.
+   */
+  alpha?: number;
 }
 
 /** Common to items placed at one position. */
@@ -202,8 +223,9 @@ export interface Placed {
  * dead astern. The eye on its left side draws the right side's frame
  * mirrored. A frame's up is the subject's forward, turned by the smallest
  * rotation that takes its up onto the frame's direction.
- * The sheet is grey (equal red, green and blue). A renderer reads its red
- * channel as grey. Keep each cell's outer 2 px transparent for half-size mips.
+ * A sheet is grey (equal red, green and blue) unless it says `colour`: a
+ * renderer reads a grey sheet's red channel as grey, and the icon's colour
+ * tints it. Keep each cell's outer 2 px transparent for half-size mips.
  */
 export interface ViewSheet {
   /** The sheet's URL. */
@@ -214,6 +236,13 @@ export interface ViewSheet {
   ringStepDeg: number;
   /** Frames in each ring; the first is 1. At most 18 rings. */
   rings: readonly number[];
+  /**
+   * The sheet is in colour: its views are drawn in their own colours, with
+   * a white tint whatever the icon's `color` (its alpha still applies). The
+   * view's fallback keeps the icon's `color`, fading with the view too.
+   * Every renderer with `viewSheets` honours it. [absent: grey]
+   */
+  colour?: boolean;
 }
 
 /** An image an icon draws: a URL, a slot in a shared atlas, or generated. */
@@ -229,6 +258,12 @@ export interface ViewRef {
   views: string;
   first: number;
   fallback?: ImageRef;
+  /**
+   * The fallback is drawn upright on screen, never turned along the
+   * course; the view itself still lies along it. Every renderer with
+   * `viewSheets` honours it. [absent: along the course]
+   */
+  upright?: boolean;
 }
 
 /**
@@ -283,8 +318,10 @@ export interface IconItem extends Placed {
   /**
    * A view (`{views, first}`) needs `rotationMode: 'course'` and takes no
    * `imageLod`. Register the sheet before drawing its icons. A set draws
-   * from one sheet. Until it loads, and if it fails, the icon draws its `fallback`
-   * (any image but a view) along its course, or nothing without one.
+   * from at most two sheets, the first two its views name; a view of a
+   * third is refused, the write changing nothing. Until its sheet
+   * loads, and if it fails, the icon draws its `fallback` (any image but a
+   * view) along its course (upright with `upright`), or nothing without one.
    */
   image: ImageRef | ViewRef;
   /** Drawn size in CSS pixels. */
@@ -484,6 +521,16 @@ export interface LineItem {
     | { kind: 'solid'; color: Color }
     | Extract<LineStyle, { kind: 'dash' }>
     | null;
+  /**
+   * A dashed `draped` line drawn over the surface (`clampTo: 'overlay'`, or
+   * any draped line where the renderer cannot drape) keeps its dash where
+   * the surface hides it, instead of the solid colour it draws there by
+   * default: a dashed ring stays dashed over mountains and 3D tiles. Like
+   * every overlay line it is still hidden past the ellipsoid's horizon.
+   * Ignored on lines that are not dashed or not drawn over the surface.
+   * [absent: solid]
+   */
+  preserveDashOnDepthFail?: boolean;
   /** Per-segment colours; changing them does not rebuild the line. */
   segmentColors?: Color[];
   segmentShow?: boolean[];
@@ -629,6 +676,15 @@ export interface ModelItem extends Placed {
    * change live.
    */
   focus?: number;
+  /**
+   * The name of one of the model's glTF animations, looped for as long as
+   * the item has it, timed by the wall clock (it plays on while the scene's
+   * clock is paused or moved). Required of every renderer, under no
+   * capability: a data layer shows its data with it. A renderer that cannot
+   * play glTF animations, or a model without that animation, draws the
+   * model still, as its file draws it. Can change live.
+   */
+  animation?: string;
   /**
    * `modelParts`: how the model's moving parts are posed. Applies to a
    * model whose mesh carries a `_PART` vertex attribute (each vertex's part
@@ -815,12 +871,21 @@ export interface Columns {
   dirty?: ReadonlyArray<{ start: number; end: number }>;
 }
 
+export interface DrawWriteOptions {
+  /**
+   * Ask the renderer for a frame after writing (default `true`). Pass `false`
+   * when writing inside `preRender` for the frame already being drawn so
+   * moving geometry does not schedule a redundant follow-up frame.
+   */
+  requestRender?: boolean;
+}
+
 export interface DrawSet<T> {
   readonly id: string;
   /** Replace every item. */
   set(items: T[]): void;
   /** Add or replace items by id. */
-  upsert(items: T[]): void;
+  upsert(items: T[], options?: DrawWriteOptions): void;
   remove(ids: string[]): void;
   clear(): void;
   /** `columns`. */
@@ -891,4 +956,11 @@ export interface DrawPort {
   atlas(id: string, images: Record<string, ImageRef>): void;
   /** `viewSheets`: register the sheet before an icon draws from it. */
   views?(id: string, sheet: ViewSheet): void;
+  /**
+   * Apply a layer-level opacity multiplier (`[0, 1]`) across all live draw sets
+   * and `rasterShell` fields whose ids start with any of `prefixes`, and inherit
+   * it on sets/fields created while the multiplier is below `1`. Returns `true`
+   * when at least one live set or field matched.
+   */
+  setPrefixAlpha(prefixes: string | readonly string[], alpha: number): boolean;
 }

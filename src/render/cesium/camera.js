@@ -279,6 +279,12 @@ export function createCesiumCamera({
     widget,
     onCommand: (cb) => commandHooks.on(cb),
   });
+  if (capabilities && !capabilities.has('keepEarthFramed'))
+    delete controlsPart.controls.keepEarthFramed;
+  if (capabilities && !capabilities.has('northLock'))
+    delete controlsPart.controls.northLocked;
+  if (capabilities && !capabilities.has('zoomAnchor'))
+    delete controlsPart.controls.zoomAnchor;
 
   // The flight this port started, while it is in progress. Cesium cancels
   // a flight in progress when another starts, including one started on

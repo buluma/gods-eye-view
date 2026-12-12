@@ -382,22 +382,28 @@ test('no turns while the page is hidden', async (context) => {
   wrapper.unmount();
 });
 
-// Play/Pause ends the row on either reading direction: its hairline and its
-// rounded corners are on the inline sides, so they mirror right to left.
-test('Play/Pause sets itself off by logical sides that mirror in right to left', async () => {
+test('Play/Pause sits apart in the opposite corner, placed by logical sides that mirror in right to left', async () => {
   const { readFileSync } = await import('node:fs');
   const css = readFileSync(
     new URL('./styles/entity-card.css', import.meta.url),
     'utf8',
   );
-  const rule =
+  const play =
+    css.match(/\.entity-hero \.entity-hero__play\s*\{([^}]*)\}/)?.[1] ?? '';
+  const group =
     css.match(
-      /\.entity-card__preview-switch \.entity-card__preview-play\s*\{([^}]*)\}/,
-    )?.[1] || '';
-  assert.match(rule, /border-inline-start:/);
-  assert.match(rule, /border-start-end-radius:\s*5px/);
-  assert.match(rule, /border-end-end-radius:\s*5px/);
-  assert.doesNotMatch(rule, /border-(left|right)\b|border-radius:/);
+      /\.entity-hero \.entity-card__preview-switch\s*\{([^}]*)\}/,
+    )?.[1] ?? '';
+  assert.match(play, /inset-inline-start:\s*auto/);
+  assert.match(play, /inset-inline-end:\s*6px/);
+  assert.match(group, /inset-inline-start:\s*6px/);
+  assert.doesNotMatch(play + group, /\b(left|right)\s*:/);
+  const wrapper = mountPreview(flight());
+  await settle(wrapper);
+  const button = playButton(wrapper).element;
+  assert.ok(button.closest('.entity-hero__play'));
+  assert.equal(button.closest('[role="group"]'), null);
+  wrapper.unmount();
 });
 
 test('picking Route starts motion that continues when automatic switching is disabled', async () => {
@@ -721,6 +727,48 @@ test('picking Cockpit immediately follows new positions and suspends motion when
   assert.equal(lat, 34);
 });
 
+test('the cockpit preview takes the drawn height of an aircraft with no reported altitude', async (t) => {
+  const { useEntityCardStore } = await import('./stores/entityCard.js');
+  mockVisibility(t);
+  const pinia = createPinia();
+  const poses = [];
+  let ready;
+  useEntityCardStore(pinia).connect({
+    previews: () => ({
+      cockpit: (_host, initial, events) => {
+        ready = events.onReady;
+        poses.push(initial);
+        return {
+          setActive() {},
+          update(pose) {
+            poses.push(pose);
+          },
+          destroy() {},
+        };
+      },
+    }),
+  });
+  const unknown = (renderAltitudeM) =>
+    flight('flight-1', { altitudeM: null, renderAltitudeM });
+  const wrapper = mountPreview(unknown(3000), pinia, {
+    ...STUBS,
+    FlightCockpitView: false,
+  });
+  t.after(() => wrapper.unmount());
+  await wrapper.get('button[aria-label="Cockpit view"]').trigger('click');
+  assert.equal(poses[0].altitudeM, null);
+  assert.equal(poses[0].renderAltitudeM, 3000);
+  assert.equal(wrapper.find('.flight-cockpit__tape--alt').exists(), false);
+  ready();
+  await settle(wrapper);
+  // Only the drawn height changes: the view still moves the camera.
+  await wrapper.setProps({ card: unknown(3200) });
+  assert.equal(poses.length, 2);
+  assert.equal(poses.at(-1).altitudeM, null);
+  assert.equal(poses.at(-1).renderAltitudeM, 3200);
+  assert.equal(wrapper.find('.flight-cockpit__tape--alt').exists(), false);
+});
+
 // Flights do not dock for now: the cockpit view stays in the card, with no
 // dock control on its image.
 test('a flight card’s cockpit view has no Dock control', async () => {
@@ -740,5 +788,107 @@ test('a flight card’s cockpit view has no Dock control', async () => {
     );
   } finally {
     wrapper.unmount();
+  }
+});
+
+test('an aircraft without a photo yet opens on its route; its Photos view says the lookup runs, then that none was found', async () => {
+  const wrapper = mountPreview(
+    flight('flight-2', { photo: null, photoStatus: 'pending' }),
+  );
+  try {
+    await settle(wrapper);
+    assert.deepEqual(shown(wrapper), ['Route'], 'the photo view does not lead');
+    assert.equal(wrapper.find('button[aria-label="Photos"]').exists(), true);
+    await wrapper.get('button[aria-label="Photos"]').trigger('click');
+    await settle(wrapper);
+    assert.deepEqual(shown(wrapper), ['Photos']);
+    const state = wrapper.get('.entity-hero__photo-state');
+    assert.equal(state.text(), 'Looking for a photo…');
+    assert.equal(state.classes().includes('is-shown'), true);
+    await wrapper.setProps({
+      card: flight('flight-2', { photo: null, photoStatus: 'missing' }),
+    });
+    await settle(wrapper);
+    assert.equal(
+      wrapper.get('.entity-hero__photo-state').text(),
+      'No photo available',
+    );
+    assert.equal(wrapper.find('.entity-hero__photo').exists(), false);
+  } finally {
+    wrapper.unmount();
+  }
+});
+
+test('an aircraft whose layer looks up no photo has no Photos view', async () => {
+  const wrapper = mountPreview(
+    flight('flight-3', { photo: null, photoStatus: null }),
+  );
+  try {
+    await settle(wrapper);
+    assert.equal(wrapper.find('button[aria-label="Photos"]').exists(), false);
+    assert.equal(wrapper.find('.entity-hero__photo-state').exists(), false);
+  } finally {
+    wrapper.unmount();
+  }
+});
+
+test('a vessel without a model or a photo shows that no photo is available', async () => {
+  const vessel = {
+    key: 'ais-live-vessels:v1',
+    kind: 'vessel',
+    layerId: 'ais-live-vessels',
+    identity: { id: 'v1' },
+    lat: null,
+    lon: null,
+    photo: null,
+    photoStatus: 'missing',
+  };
+  const wrapper = mountPreview(vessel);
+  try {
+    await settle(wrapper);
+    assert.equal(wrapper.get('.entity-hero').attributes('data-hero'), 'photo');
+    assert.equal(
+      wrapper.get('.entity-hero__photo-state').text(),
+      'No photo available',
+    );
+    await wrapper.setProps({ card: { ...vessel, photoStatus: 'pending' } });
+    await settle(wrapper);
+    assert.equal(
+      wrapper.get('.entity-hero__photo-state').text(),
+      'Looking for a photo…',
+    );
+  } finally {
+    wrapper.unmount();
+  }
+});
+
+test('a lookup without a photo never changes the top image: a mapped vessel or a routeless aircraft keeps its map', async () => {
+  const cards = [
+    {
+      key: 'ais-live-vessels:v2',
+      kind: 'vessel',
+      layerId: 'ais-live-vessels',
+      identity: { id: 'v2' },
+      lat: 30,
+      lon: 32,
+      photo: null,
+      photoStatus: 'missing',
+    },
+    flight('flight-4', { route: null, photo: null, photoStatus: 'pending' }),
+  ];
+  for (const card of cards) {
+    const wrapper = mountPreview(card);
+    try {
+      await settle(wrapper);
+      assert.equal(
+        wrapper.get('.entity-hero').attributes('data-hero'),
+        'map',
+        card.key,
+      );
+      assert.equal(wrapper.find('.entity-hero__photo-state').exists(), false);
+      assert.equal(wrapper.find('button[aria-label="Photos"]').exists(), false);
+    } finally {
+      wrapper.unmount();
+    }
   }
 });

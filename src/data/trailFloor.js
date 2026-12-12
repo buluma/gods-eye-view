@@ -90,8 +90,10 @@ function floorMembers(groundFloor) {
  * floors the history again on what they found (`refloor`).
  * @param {object} options
  * @param {Array<{lat: number, lon: number, timeMs: number, onGround: boolean,
- *   heightM: number|null}>} options.points - The history, oldest first;
- *   `heightM` is the point's own ellipsoidal height, or null when it has none.
+ *   heightM: number|null, simulated?: boolean}>} options.points - The history,
+ *   oldest first; `heightM` is the point's own ellipsoidal height, or null
+ *   when it has none; `simulated` marks a simulated contact's point, whose
+ *   fix never breaks from another such for speed (`trailFixBreaks`).
  *   Only the newest `maxPoints` are looked up and kept (mutated).
  * @param {object} options.groundFloor - The floor service.
  * @param {number} options.meshReachKm - How far from the camera the mesh
@@ -142,18 +144,22 @@ export async function floorTrailHistory({
   // the floor, and is left out (the line breaks there) until the floor under
   // it is known, never drawn at its own height. A point in the air with no
   // altitude rests on the floor too (see `layout`).
-  const waypoints = parsed.map(({ lat, lon, heightM, onGround, timeMs }) => ({
-    lat,
-    lon,
-    cell: null,
-    key: null,
-    timeMs,
-    onGround,
-    heightM,
-    noHeight: !onGround && heightM == null,
-    // Stands on the floor once it is known: cold until then.
-    restsOnFloor: onGround || heightM == null,
-  }));
+  const waypoints = parsed.map(
+    ({ lat, lon, heightM, onGround, timeMs, track, simulated }) => ({
+      lat,
+      lon,
+      track,
+      simulated: simulated === true,
+      cell: null,
+      key: null,
+      timeMs,
+      onGround,
+      heightM,
+      noHeight: !onGround && heightM == null,
+      // Stands on the floor once it is known: cold until then.
+      restsOnFloor: onGround || heightM == null,
+    }),
+  );
   const count = waypoints.length;
   // A run of points in the air with no altitude joins the line where it is
   // next to a ground point, or one low over a known floor (within
@@ -227,11 +233,13 @@ export async function floorTrailHistory({
   };
   const backfillFixes = ({ alone }, positions) =>
     trailBackfillFixes(
-      waypoints.map(({ timeMs, onGround }, i) => ({
+      waypoints.map(({ timeMs, onGround, track, simulated }, i) => ({
         position: positions[i],
         timeMs,
         nullAltitude: alone[i],
         onGround,
+        track,
+        simulated,
       })),
     );
   // A history that ends in the air does not join an aircraft now on the
@@ -573,7 +581,7 @@ function lonLatOf(position) {
  * @param {number} maxPoints - Point limit across all segments.
  * @param {object} groundFloor - The floor service.
  * @param {{nullAltitude?: boolean, onGround?: boolean, track?: number,
- *   estimated?: boolean, breakBefore?: boolean}} [options] - As
+ *   estimated?: boolean, breakBefore?: boolean, simulated?: boolean}} [options] - As
  *   `insertTrailFix`; `onGround` places the report on the floor.
  * @param {(position: object) => object} [air] - Where a report in the air
  *   goes; as reported by default.

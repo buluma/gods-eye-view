@@ -29,6 +29,7 @@ function harness(
     pick = () => null,
     inciwebIndex = null,
     cardHit = () => null,
+    openContextCard,
     publication = async () => ({
       createdMs: 1757000000000,
       changedMs: 1757900000000,
@@ -43,6 +44,15 @@ function harness(
   const input = fakeInputUnderLabel(viewer);
   const clicks = {
     handler: (click) => input.click(click.position),
+    // A camera drag that returns to its start before the button lifts.
+    drag(position = { x: 10, y: 10 }) {
+      const far = { x: position.x + 120, y: position.y + 80 };
+      input.down(position);
+      input.move(far, position);
+      input.move(position, far);
+      input.up(position);
+      input.click(position);
+    },
     // Only the label's own overlay handler is left.
     get destroyed() {
       return input.input.subscriberCount() === 1 ? 1 : 0;
@@ -50,6 +60,7 @@ function harness(
   };
   const layer = createFirePerimetersLayer({
     source,
+    openContextCard,
     overlayHost: {
       setEntries(sourceId, entries) {
         overlay.entries.set(sourceId, entries);
@@ -127,6 +138,7 @@ const fire = {
   complexity: 'Type 3 Incident',
   complexName: 'ROWE CREEK COMPLEX',
   lastGrowthTime: 1757950000000,
+  perimeterTime: 1757940000000,
   anchor: perimeterAnchorDegrees([[ring]]),
 };
 /** One piece of `fireId`'s area: one polygon, outlined by its rings. */
@@ -735,6 +747,40 @@ test('analyst records expose incident facts without geometry payloads', async ()
   assert.ok(Math.abs(records[0].lat - 35.2333) < 0.01);
   assert.ok(Math.abs(records[0].lon - -108.0333) < 0.01);
   assert.equal('polygons' in records[0] || 'anchor' in records[0], false);
+  // The card's imagery date only: not a fact of its own.
+  assert.equal('perimeterTime' in records[0], false);
+});
+
+test("a fire's outline is every piece's polygons, with its mapping time", async () => {
+  const east = ring.map(([lon, lat]) => [lon + 1, lat]);
+  // Its feed row had no polygon date: the last edit is not one.
+  const other = { ...fire, id: 'other', perimeterTime: null };
+  const h = harness({
+    getSnapshot: async () =>
+      snap([fire, other], {
+        pieces: [
+          pieceOf(fire.id),
+          pieceOf(fire.id, { rings: [east] }),
+          pieceOf(other.id),
+        ],
+      }),
+  });
+  await h.layer.update(h.viewer);
+  const record = h.layer
+    .getAnalystRecords()
+    .find((item) => item.id === fire.id);
+  assert.deepEqual(h.layer.contextOutline(record), {
+    area: [[ring], [east]],
+    at: fire.perimeterTime,
+  });
+  const undated = h.layer
+    .getAnalystRecords()
+    .find((item) => item.id === 'other');
+  assert.equal(undated.lastGrowthTime, fire.lastGrowthTime);
+  assert.equal(h.layer.contextOutline(undated).at, null);
+  assert.equal(h.layer.contextOutline({ id: 'gone' }), null);
+  h.layer.destroy(h.viewer);
+  assert.equal(h.layer.contextOutline(record), null);
 });
 
 test('historical analyst records hold no time after the moment shown', async () => {
@@ -1248,4 +1294,21 @@ test('a historical card checks its complex page when every own-name page is of a
     ]);
     h.layer.destroy();
   }
+});
+
+test('a camera drag ending over a perimeter neither selects it nor opens Context', async () => {
+  const contextPicks = [];
+  const h = harness(
+    { getSnapshot: async () => snap([fire]) },
+    {
+      pick: () => perimeterPick('fire-perimeter:2026-NMGNF-000123:0'),
+      openContextCard: (pick) => contextPicks.push(pick),
+    },
+  );
+  await h.layer.update(h.viewer);
+  h.clicks.drag();
+  assert.equal(h.overlay.entries.get('fire-perimeters')?.length ?? 0, 0);
+  assert.deepEqual(contextPicks, []);
+  h.clicks.handler({ position: { x: 10, y: 10 } });
+  assert.equal(contextPicks.length, 1, 'a plain click still opens Context');
 });

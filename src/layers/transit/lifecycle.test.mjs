@@ -54,6 +54,23 @@ import {
 import { fakeSceneQuery } from '../../testSupport/fakeCesiumScene.mjs';
 import { framePortFor } from '../../testSupport/fakeFramePort.mjs';
 import { registerStyleStages } from '../../styles/styleStages.js';
+import {
+  TRANSIT_ENABLED_FEEDS,
+  getTransitFeed,
+  publicTransitCatalog,
+  transitFeedsInRange,
+} from '../../data/transitFeeds.js';
+import {
+  coverageFlyHeightM,
+  coverageMarkerId,
+} from '../../data/coverageMarkers.js';
+import { TIMETABLE_RING } from '../../data/transitIcons.js';
+import { TIMETABLE_POSITION_ALPHA } from '../../data/transitPolicy.js';
+import {
+  CATALOG_RETRY_FIRST_MS,
+  CATALOG_RETRY_MAX_MS,
+  catalogRetryDelayMs,
+} from './viewport.js';
 
 const BOSTON = { lat: 42.3601, lon: -71.0589 };
 
@@ -291,6 +308,8 @@ function harness(
   /** @type {Map<string, (url: string) => {status:number, body?:object, headers?:object}>} */
   const responders = new Map();
   const requested = [];
+  /** Every flight the camera was asked for, in order. */
+  const flights = [];
 
   globalThis.document = Object.assign(new EventTarget(), {
     visibilityState: 'visible',
@@ -415,6 +434,8 @@ function harness(
   // port, which reads the fake globe the same way. The selected trail is
   // drawn through the draw port.
   const draw = fakeDrawPort();
+  /** What the camera port follows (`follow`), as the renderer's holds it. */
+  let followed = null;
   const unbindCamera = bindRenderer(viewer, {
     draw,
     query: {
@@ -498,6 +519,16 @@ function harness(
           remove();
         };
       },
+      get followed() {
+        return followed;
+      },
+      follow(target) {
+        followed = target ?? null;
+      },
+      cancelFlight() {},
+      flyTo(destination, options) {
+        flights.push({ destination, options });
+      },
       pose() {
         const carto = viewer.camera.positionCartographic;
         return {
@@ -564,6 +595,7 @@ function harness(
     overlaySources,
     credits,
     requested,
+    flights,
     serve(feedId, responder) {
       responders.set(feedId, responder);
     },
@@ -595,6 +627,8 @@ function harness(
     vehicles: () => [
       ...layer.testing._transitStateForTest()._vehicles.values(),
     ],
+    /** What the camera follows now, or null. */
+    followed: () => followed,
     frame() {
       preRender.raiseEvent();
     },
@@ -2105,6 +2139,78 @@ test('the selected card anchors to the live marker every frame and republishes t
   // A hidden marker anchors nothing.
   entry.marker.show = false;
   assert.equal(card.position(), null);
+});
+
+test('a followed vehicle is followed where it is drawn, and let go when it leaves its feed', async (t) => {
+  const app = harness(t);
+  const start = Date.now();
+  let listed = true;
+  let lat = 42.36;
+  serveMbta(app, () =>
+    listed ? [vehicle('b', lat, -71.06, reported(), { label: '7' })] : [],
+  );
+  app.layer.enable(app.viewer);
+  await app.layer.update();
+  app.settle();
+  const entry = app.vehicles()[0];
+
+  // Its card's Follow: selected as a click selects it, then followed.
+  assert.equal(app.layer.trackById('7'), true);
+  assert.equal(app.state()._selectedKey, entry.key);
+  const target = app.followed();
+  assert.equal(target?.key, `transit:${entry.key}`);
+  assert.equal(app.layer.isFollowed(), true);
+  assert.equal(app.layer.trackById(entry.key), true, 'followed already');
+  assert.equal(app.followed(), target, 'and the same follow goes on');
+
+  // A report 280 m north: the vehicle glides there between reports, and the
+  // camera's target is the marker as drawn, frame by frame, never the fix.
+  app.advance(TRANSIT_POLL_MS);
+  lat = 42.3625;
+  await app.layer.update();
+  app.advance(start - AGE_MS + LAG_MS + 2_000 - Date.now());
+  let worst = 0;
+  let longest = 0;
+  let previous = null;
+  for (let f = 0; f < 60; f += 1) {
+    app.advance(16);
+    app.frame();
+    const at = target.position(Date.now());
+    worst = Math.max(
+      worst,
+      Cesium.Cartesian3.distance(at, entry.marker.position),
+    );
+    if (previous)
+      longest = Math.max(longest, Cesium.Cartesian3.distance(at, previous));
+    previous = at;
+  }
+  assert.ok(app.state()._moving.has(entry), 'it moved throughout');
+  assert.ok(worst < 1e-6, `on the drawn marker (worst gap ${worst} m)`);
+  assert.ok(
+    longest > 0 && longest < 10,
+    `smoothly (longest step ${longest} m)`,
+  );
+  assert.notEqual(
+    target.position(Date.now()),
+    entry.marker.position,
+    'a copy, never the marker’s own vector',
+  );
+  // It stays selected, its trail drawn, while it is followed.
+  assert.equal(app.state()._selectedKey, entry.key);
+  const trails = app.layer.testing._transitPartsForTest().trails;
+  assert.notEqual(trails.diagnostics(), null, 'its trail is drawn');
+
+  // It leaves its feed: two missed polls remove it, and the follow ends.
+  listed = false;
+  for (let i = 0; i < 2; i += 1) {
+    app.advance(TRANSIT_POLL_MS);
+    await app.layer.update();
+  }
+  assert.equal(app.vehicles().length, 0);
+  assert.equal(app.state()._selectedKey, null);
+  assert.equal(app.followed(), null, 'the camera lets go');
+  assert.equal(app.layer.isFollowed(), false);
+  assert.equal(trails.diagnostics(), null, 'and its trail goes');
 });
 
 test('DETECT gets the same candidate list back until something could have changed it', async (t) => {
@@ -3631,8 +3737,13 @@ test('sensor clicks map displayed pixels into the pre-shader pick buffer', async
   assert.equal(actual.y, 540);
   preset = 'thermal';
   uniforms.pixelation = 1.5;
+  // Clicks in the black margin outside the FLIR tube are ignored; clicks
+  // inside the circular aperture snap to the thermal pixel grid.
+  actual = null;
   click(new Cesium.Cartesian2(100.9, 200.1));
-  assert.ok(Math.abs(actual.x - 100.5) < 1e-6);
+  assert.equal(actual, null);
+  click(new Cesium.Cartesian2(700.9, 200.1));
+  assert.ok(Math.abs(actual.x - 700.5) < 1e-6);
   assert.ok(Math.abs(actual.y - 201) < 1e-6);
   assert.equal(app.state()._selectedKey, entry.key);
 });
@@ -4107,7 +4218,11 @@ test('the prompt names the altitude the gate opens at, not 3,000 km', async (t) 
   const app = harness(t, { altitude: 2_900_000 });
   app.layer.enable(app.viewer);
   await app.layer.update();
-  assert.deepEqual(app.requested, [], 'nothing loads over Boston');
+  assert.deepEqual(
+    app.requested.filter((url) => url !== '/api/transit/feeds'),
+    [],
+    'nothing loads over Boston',
+  );
   assert.equal(
     app.layer.getStats().statusMessage,
     'Fly below 2,850 km to a covered region',
@@ -4588,4 +4703,327 @@ test('a model hands over at the icon’s drawn size, its preset’s scale and ha
     assert.equal(item.symPx, entry.marker.width, style);
     if (style === 'thermal') assert.ok(item.symPx > 25, `${item.symPx}`);
   }
+});
+
+const SYDNEY = { lat: -33.8688, lon: 151.2093 };
+/** A feed a server's catalog lists that this build does not register. */
+const SERVER_FEED = Object.freeze({
+  id: 'server-sydney',
+  name: 'Sydney Light Rail',
+  operator: 'An operator',
+  region: 'Sydney, NSW',
+  center: { lat: SYDNEY.lat, lon: SYDNEY.lon },
+  loadRadiusKm: 40,
+  license: 'CC BY 4.0',
+  licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+  attribution: 'An operator',
+  historyRetention: false,
+  defaultMode: 'tram',
+});
+const tickImmediate = () => new Promise((resolve) => setImmediate(resolve));
+
+test('a feed the server catalog adds is polled and drawn where the camera looks', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const app = harness(t, { at: SYDNEY });
+  assert.deepEqual(
+    transitFeedsInRange(SYDNEY.lat, SYDNEY.lon, 40),
+    [],
+    'no registered feed covers Sydney',
+  );
+  app.serve('feeds', () => ({
+    status: 200,
+    body: { feeds: [...publicTransitCatalog(), SERVER_FEED] },
+  }));
+  app.serve(SERVER_FEED.id, () => ({
+    status: 200,
+    body: snapshot(
+      SERVER_FEED.id,
+      SERVER_FEED.name,
+      [vehicle('t1', SYDNEY.lat, SYDNEY.lon, reported(), { routeId: 'L1' })],
+      { fetchedAt: Date.now() },
+    ),
+  }));
+  app.layer.enable(app.viewer);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  await app.layer.update();
+  assert.ok(app.requested.includes('/api/transit/feeds'));
+  assert.ok(
+    app.requested.includes(`/api/transit/vehicles/${SERVER_FEED.id}`),
+    'the catalog feed is polled',
+  );
+  const [entry] = app.vehicles();
+  assert.equal(entry.feedId, SERVER_FEED.id);
+  // No route type: its mode is the catalog's default.
+  assert.equal(entry.mode, 'tram');
+  assert.ok(app.credits.includes(`transit-${SERVER_FEED.id}`));
+  app.settle();
+  app.layer.testing._transitPartsForTest().selection.selectVehicle(entry.key);
+  const card = app.overlaySources.get('transit-selected')?.[0];
+  assert.match(card.details.join(' | '), /Sydney Light Rail · Sydney, NSW/);
+});
+
+test('without a catalog, or with the built-in one, the registry feeds are polled as before', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  for (const catalog of [null, publicTransitCatalog()]) {
+    await t.test(catalog ? 'built-in catalog' : 'catalog fails', async (t) => {
+      const app = harness(t);
+      if (catalog)
+        app.serve('feeds', () => ({ status: 200, body: { feeds: catalog } }));
+      serveMbta(app, () => [vehicle('bus-1', 42.36, -71.06, reported())]);
+      app.layer.enable(app.viewer);
+      for (let i = 0; i < 4; i += 1) await tickImmediate();
+      await app.layer.update();
+      const expected = transitFeedsInRange(BOSTON.lat, BOSTON.lon).map(
+        (feed) => feed.id,
+      );
+      assert.deepEqual(
+        [...app.state()._activeFeeds.keys()].sort(),
+        expected.sort(),
+      );
+      for (const id of expected)
+        assert.equal(app.state()._activeFeeds.get(id), getTransitFeed(id));
+      assert.deepEqual(
+        app.vehicles().map((entry) => entry.key),
+        ['mbta:bus-1'],
+      );
+    });
+  }
+});
+
+test('a failing catalog is asked for again with a backoff while the layer is on', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const app = harness(t);
+  app.layer.enable(app.viewer);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  const asked = () =>
+    app.requested.filter((url) => url === '/api/transit/feeds').length;
+  assert.equal(asked(), 1);
+  app.advance(CATALOG_RETRY_FIRST_MS - 1);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  assert.equal(asked(), 1);
+  app.advance(1);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  assert.equal(asked(), 2);
+  assert.equal(catalogRetryDelayMs(2), 2 * CATALOG_RETRY_FIRST_MS);
+  assert.equal(catalogRetryDelayMs(99), CATALOG_RETRY_MAX_MS);
+  app.layer.disable(app.viewer);
+  app.advance(CATALOG_RETRY_MAX_MS);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  assert.equal(asked(), 2, 'stopped with the layer');
+});
+
+test('a vehicle placed from its timetable is drawn dimmed with a hollow halo; its card says so', async (t) => {
+  const app = harness(t);
+  serveMbta(app, () => [
+    vehicle('live', 42.36, -71.06, reported(), { routeId: 'Red' }),
+    vehicle('sched:T1', 42.362, -71.062, reported(), {
+      routeId: 'Red',
+      positionSource: 'schedule',
+      headsign: 'Alewife',
+    }),
+    vehicle('odd', 42.364, -71.064, reported(), { positionSource: 'psychic' }),
+  ]);
+  app.layer.enable(app.viewer);
+  await app.layer.update();
+  app.settle();
+  const byKey = new Map(app.vehicles().map((entry) => [entry.key, entry]));
+  assert.deepEqual(
+    [...byKey.keys()].sort(),
+    ['mbta:live', 'mbta:sched:T1'],
+    'a position from an unknown source is not drawn',
+  );
+  const live = byKey.get('mbta:live');
+  const placed = byKey.get('mbta:sched:T1');
+  assert.equal(live.timetable, false);
+  assert.equal(placed.timetable, true);
+  const opaque = colourOf(live.marker.color);
+  const dimmed = colourOf(placed.marker.color);
+  assert.equal(opaque.alpha, 1);
+  assert.ok(Math.abs(dimmed.alpha - TIMETABLE_POSITION_ALPHA) < 1e-9);
+  for (const channel of ['red', 'green', 'blue'])
+    assert.ok(
+      Math.abs(dimmed[channel] - opaque[channel]) < 1e-6,
+      `the same mode colour, dimmed (${channel})`,
+    );
+  const svg = (uri) =>
+    Buffer.from(uri.split(',')[1], 'base64').toString('utf8');
+  assert.ok(svg(placed.marker.image).includes(TIMETABLE_RING));
+  assert.ok(!svg(live.marker.image).includes(TIMETABLE_RING));
+
+  const selection = app.layer.testing._transitPartsForTest().selection;
+  selection.selectVehicle(placed.key);
+  let text = app.overlaySources.get('transit-selected')[0].details.join(' | ');
+  assert.match(text, /Timetable position/);
+  assert.doesNotMatch(text, /Reported/);
+  selection.selectVehicle(live.key);
+  text = app.overlaySources.get('transit-selected')[0].details.join(' | ');
+  assert.match(text, /Reported/);
+  assert.doesNotMatch(text, /Timetable position/);
+});
+
+test('camera moves never bring a failed catalog forward: it waits for its backoff', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const app = harness(t);
+  app.layer.enable(app.viewer);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  const asked = () =>
+    app.requested.filter((url) => url === '/api/transit/feeds').length;
+  assert.equal(asked(), 1);
+  const { viewport } = app.layer.testing._transitPartsForTest();
+  for (let i = 0; i < 5; i += 1) {
+    viewport.runProximityCheck();
+    for (let j = 0; j < 4; j += 1) await tickImmediate();
+  }
+  assert.equal(asked(), 1, 'five checks before the retry ask nothing');
+  assert.equal(app.state()._catalogFailures, 1);
+  app.advance(CATALOG_RETRY_FIRST_MS);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  assert.equal(asked(), 2, 'the retry asks once');
+  assert.equal(app.state()._catalogFailures, 2);
+});
+
+test('turning the layer off and on never brings a failed catalog forward', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const app = harness(t);
+  const flush = async () => {
+    for (let i = 0; i < 4; i += 1) await tickImmediate();
+  };
+  const asked = () =>
+    app.requested.filter((url) => url === '/api/transit/feeds').length;
+  app.layer.enable(app.viewer);
+  await flush();
+  assert.equal(asked(), 1);
+  app.layer.disable(app.viewer);
+  app.layer.enable(app.viewer);
+  await flush();
+  assert.equal(asked(), 1, 'nothing asked on enable before the backoff');
+  app.advance(CATALOG_RETRY_FIRST_MS - 1_000);
+  await flush();
+  assert.equal(asked(), 1);
+  app.advance(1_000);
+  await flush();
+  assert.equal(asked(), 2, 'asked once when the backoff is due');
+  app.advance(1_000);
+  await flush();
+  assert.equal(asked(), 2);
+});
+
+test('HAL-1704: setVolumeCap reconciles loaded transit vehicles immediately and restores full fleet when cleared', async (t) => {
+  const app = harness(t);
+  const fleet = [1, 2, 3, 4, 5].map((i) =>
+    vehicle(`V${i}`, BOSTON.lat + i * 0.001, BOSTON.lon),
+  );
+  serveMbta(app, () => fleet);
+  app.layer.enable(app.viewer);
+  await app.layer.update();
+  assert.equal(app.vehicles().length, 5);
+
+  app.layer.setVolumeCap({ maxVehicles: 2 });
+  assert.equal(
+    app.vehicles().length,
+    2,
+    'tightening setVolumeCap trims loaded vehicles immediately',
+  );
+
+  app.layer.setVolumeCap(null);
+  for (let i = 0; i < 6; i += 1) await tickImmediate();
+  assert.equal(
+    app.vehicles().length,
+    5,
+    'clearing setVolumeCap re-polls and restores full transit fleet',
+  );
+});
+
+/** The covered feeds' markers: the live point set whose id ends `:coverage`. */
+function coverageSet(app) {
+  return [...app.draw.sets.values()].find(
+    (set) => !set.disposed && set.spec.id.endsWith(':coverage'),
+  );
+}
+
+test('above the gate every feed has a marker; below it, and with the layer off, none shows', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const app = harness(t, { altitude: 10_000_000 });
+  const set = coverageSet(app);
+  assert.equal(set.show, false, 'hidden while the layer is off');
+  app.layer.enable(app.viewer);
+  assert.equal(set.show, true, 'the globe shows where vehicles are');
+  assert.deepEqual(
+    [...set.items.keys()].sort(),
+    TRANSIT_ENABLED_FEEDS.map((feed) =>
+      coverageMarkerId('transit', feed.id),
+    ).sort(),
+    'one marker per registered feed until the catalog answers',
+  );
+  app.viewer.camera.positionCartographic.height = 4_000;
+  app.lookAt({ west: -71.1, south: 42.3, east: -71.0, north: 42.4 });
+  app.advance(1_000);
+  assert.equal(set.show, false, 'vehicles take over below the gate');
+  app.layer.disable(app.viewer);
+  assert.equal(set.show, false);
+});
+
+test('the catalog is read from orbit and its feeds are marked too', async (t) => {
+  const app = harness(t, { altitude: 10_000_000 });
+  app.serve('feeds', () => ({
+    status: 200,
+    body: { feeds: [...publicTransitCatalog(), SERVER_FEED] },
+  }));
+  app.layer.enable(app.viewer);
+  for (let i = 0; i < 4; i += 1) await tickImmediate();
+  assert.ok(app.requested.includes('/api/transit/feeds'));
+  assert.ok(
+    coverageSet(app).items.has(coverageMarkerId('transit', SERVER_FEED.id)),
+  );
+  assert.deepEqual(
+    app.requested.filter((url) => url !== '/api/transit/feeds'),
+    [],
+    'no feed is polled from orbit',
+  );
+});
+
+test('a marker belongs to the layer and its click flies straight down over its feed', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const app = harness(t, { altitude: 10_000_000 });
+  app.layer.enable(app.viewer);
+  const set = coverageSet(app);
+  const feed = getTransitFeed('mbta');
+  const markerId = coverageMarkerId('transit', feed.id);
+  assert.equal(app.pickOwners.get('transit')(markerId), true);
+  assert.equal(
+    app.pickOwners.get('transit')(coverageMarkerId('transit', 'nowhere')),
+    false,
+  );
+  assert.equal(
+    app.pickOwners.get('transit')(coverageMarkerId('rail', feed.id)),
+    false,
+    "another layer's marker for the same feed id is not Transit's",
+  );
+  const navigated = [];
+  app.layer.attachShellServices({
+    runNavigation: (navigate) => {
+      navigated.push('explicit');
+      return navigate();
+    },
+  });
+  assert.equal(
+    app.layer.recordIdForPick(markerId),
+    null,
+    'a marker opens no card',
+  );
+  app.viewer.scene.pick = () => ({
+    primitive: {},
+    id: { set: set.spec.id, id: markerId },
+  });
+  app.input.click(new Cesium.Cartesian2(500, 400));
+  assert.deepEqual(navigated, ['explicit'], 'an explicit camera action');
+  assert.equal(app.flights.length, 1);
+  const { destination, options } = app.flights[0];
+  assert.deepEqual(destination, {
+    lon: feed.center.lon,
+    lat: feed.center.lat,
+    height: coverageFlyHeightM(feed.loadRadiusKm),
+  });
+  assert.equal(options.orientation.pitch, -Math.PI / 2);
+  assert.equal(app.state()._selectedKey, null, 'nothing is selected');
 });

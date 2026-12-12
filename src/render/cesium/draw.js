@@ -32,7 +32,10 @@
  * `findDraw` for one (`rendererOf.js`).
  */
 import * as Cesium from 'cesium';
-import { TRAIL_DRAW_ORDER } from '../../data/spriteOrder.js';
+import {
+  CARTOGRAPHIC_BORDER_DRAW_ORDER,
+  TRAIL_DRAW_ORDER,
+} from '../../data/spriteOrder.js';
 import { temeToPseudoFixed } from '../../geo/celestial.js';
 import { alongLength } from '../../geo/polyline.js';
 import { clusterScreenPoints } from '../../geo/screenCluster.js';
@@ -45,7 +48,11 @@ import {
 } from '../../data/iconTrueSize.js';
 import { isViewRef, viewLayout } from '../../data/viewSheet.js';
 import { blendHost } from './setBlend.js';
-import { restoreFrameCamera } from './heights.js';
+import {
+  holdFrameCredits,
+  releaseFrameCredits,
+  restoreFrameCamera,
+} from './heights.js';
 import { createModelSets } from './drawModels.js';
 import { materialTexture } from './internals.js';
 import { createMeshSets } from './drawMeshes.js';
@@ -116,6 +123,14 @@ function heightReferenceOf(height, clampTo = 'both') {
 /** The eye's height (metres) up to which `OVERLAY_HORIZON` takes `k` from
  *  it rather than from the eye's position. */
 const OVERLAY_HEIGHT_K = 100_000;
+
+/**
+ * The fewest plain lines drawn over the surface (`overlayBatchable`) that a
+ * set draws in one primitive. Fewer each draw in a primitive of their own,
+ * which takes a new colour in place; a batch is built anew when any of its
+ * lines changes.
+ */
+const OVERLAY_BATCH_MIN = 32;
 
 /**
  * Whether a fragment of an overlay (shapes clamped `'overlay'`, and draped
@@ -204,10 +219,31 @@ void main()
  * end onto the near plane, that point, cut as Cesium cuts it, so the
  * fragments are tested along the segment drawn.
  */
-let overlayLineShaders;
+const overlayLineShaders = new Map();
 function overlayLineAppearance(material) {
-  if (!overlayLineShaders) {
-    const plain = new Cesium.PolylineMaterialAppearance();
+  return new Cesium.PolylineMaterialAppearance({
+    material,
+    ...overlayShadersOf(Cesium.PolylineMaterialAppearance),
+  });
+}
+
+/**
+ * The appearance of lines drawn over the surface in one batch, each in its
+ * own colour (`overlayBatch`): Cesium's per-instance colour polyline
+ * appearance, its fragments past the horizon dropped as
+ * `overlayLineAppearance` drops them.
+ */
+function overlayColorAppearance() {
+  return new Cesium.PolylineColorAppearance(
+    overlayShadersOf(Cesium.PolylineColorAppearance),
+  );
+}
+
+/** A polyline appearance's shaders, made to drop what is past the horizon. */
+function overlayShadersOf(Appearance) {
+  let shaders = overlayLineShaders.get(Appearance);
+  if (!shaders) {
+    const plain = new Appearance();
     const vs = plain.vertexShaderSource;
     const fs = plain.fragmentShaderSource;
     const main = /void main\(\)\s*\{/g;
@@ -233,7 +269,7 @@ function overlayLineAppearance(material) {
     if (vsBody === vs.slice(vsAt))
       throw new Error('Cesium polyline shader no longer places its corners');
     const fsAt = lastMain(fs);
-    overlayLineShaders = {
+    shaders = {
       vertexShaderSource: `${vs.slice(0, vsAt)}out vec3 v_overlayRte;\n${vsBody}`,
       fragmentShaderSource: `${fs.slice(0, fsAt)}in vec3 v_overlayRte;\n${OVERLAY_HORIZON}\n${fs
         .slice(fsAt)
@@ -242,11 +278,9 @@ function overlayLineAppearance(material) {
           'void main()\n{\n    if (overlayPastHorizon(v_overlayRte)) discard;',
         )}`,
     };
+    overlayLineShaders.set(Appearance, shaders);
   }
-  return new Cesium.PolylineMaterialAppearance({
-    material,
-    ...overlayLineShaders,
-  });
+  return shaders;
 }
 
 /** The longest straight step of an overlay fill's edges and triangles, in
@@ -879,6 +913,20 @@ export function createCesiumDraw({
   now = () => performance.now(),
 }) {
   const sets = new Map();
+  // Active prefix-level layer opacity multipliers (`prefix -> alpha in [0, 1)`),
+  // applied to live sets/fields and inherited by sets/fields created mid-fade.
+  const prefixAlphas = new Map();
+  const rasterFields = new Map();
+  const clampUnit = (value) =>
+    Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
+  const prefixAlphaFor = (id) => {
+    if (typeof id !== 'string' || prefixAlphas.size === 0) return 1;
+    let alpha = 1;
+    for (const [prefix, value] of prefixAlphas) {
+      if (id.startsWith(prefix)) alpha *= value;
+    }
+    return alpha;
+  };
   // Lines fade with the age of their points (`LineItem.ageFade`).
   const ageFades = capabilities.has('lineAgeFade');
   // And draw only within a span of the scene clock (`LineAgeFade.showMs`).
@@ -932,6 +980,7 @@ export function createCesiumDraw({
     const record = {
       kind,
       spec,
+      prefixAlpha: prefixAlphaFor(spec.id),
       items,
       listeners,
       host: null,
@@ -966,15 +1015,15 @@ export function createCesiumDraw({
     // would draw that frame twice), or its next frame draws the change.
     const ownerFrames = () => spec.motionClock?.frames === 'owner';
     // Changed in place: what height queries see through may have changed.
-    const patched = () => {
+    const patched = (shouldRequest = true) => {
       setsVersion += 1;
-      if (!ownerFrames()) requestRender();
+      if (shouldRequest && !ownerFrames()) requestRender();
     };
     // Icons changed in place: height queries see through the sets' pick
     // ids, which an icon keeps, so only icons added or gone change them.
-    const iconsPatched = (synced) => {
+    const iconsPatched = (synced, shouldRequest = true) => {
       if (synced === ICONS_CHANGED) setsVersion += 1;
-      if (!ownerFrames()) requestRender();
+      if (shouldRequest && !ownerFrames()) requestRender();
     };
     // A shape's pulse the renderer cannot run is refused before anything
     // changes.
@@ -1008,15 +1057,17 @@ export function createCesiumDraw({
         rebuild();
         requestRender();
       },
-      upsert(list) {
+      upsert(list, options) {
+        const shouldRequest = options?.requestRender !== false;
         checkPulses(list);
         // Icons drawn already, with the images they are drawn with, each
         // changed where it is.
-        if (patchDrawnIcons(record, list)) return iconsPatched(ICONS_KEPT);
+        if (patchDrawnIcons(record, list))
+          return iconsPatched(ICONS_KEPT, shouldRequest);
         if (onGpu(record, list)) {
           for (const item of list) items.set(item.id, item);
           record.gpu.write(list);
-          return patched();
+          return patched(shouldRequest);
         }
         // Points restyled, moved or added keep the pick ids they had, so
         // only points added change what height queries see through.
@@ -1024,7 +1075,7 @@ export function createCesiumDraw({
         if (points) {
           for (const item of list) items.set(item.id, item);
           if (points === POINTS_ADDED) setsVersion += 1;
-          requestRender();
+          if (shouldRequest) requestRender();
           return;
         }
         // Models are changed where they are; moved or restyled they keep
@@ -1034,14 +1085,14 @@ export function createCesiumDraw({
           const added = modelSets.upsert(record, list);
           for (const item of list) items.set(item.id, item);
           if (added) setsVersion += 1;
-          requestRender();
+          if (shouldRequest) requestRender();
           return;
         }
         // Lines that only change how they show or where an undraped one
         // runs, and clamped shapes that only show or hide, or a few colour
         // fills that only move (`moveShape`), are changed where they are.
         if (
-          patchLines(record, list) ||
+          patchLines(record, list, shouldRequest) ||
           patchShapes(record, list) ||
           (kind === 'quads' && quadSets.upsert(record, list)) ||
           (kind === 'meshes' && meshSets.upsert(record, list))
@@ -1049,7 +1100,7 @@ export function createCesiumDraw({
           for (const item of list) items.set(item.id, item);
           if (kind === 'lines') noteFlows(record);
           setsVersion += 1;
-          requestRender();
+          if (shouldRequest) requestRender();
           return;
         }
         for (const item of list) items.set(item.id, item);
@@ -1057,9 +1108,9 @@ export function createCesiumDraw({
           record,
           list.map((item) => item.id),
         );
-        if (synced) return iconsPatched(synced);
+        if (synced) return iconsPatched(synced, shouldRequest);
         rebuild();
-        requestRender();
+        if (shouldRequest) requestRender();
       },
       remove(ids) {
         for (const id of ids) items.delete(id);
@@ -1099,6 +1150,16 @@ export function createCesiumDraw({
           if (options.motionClock.frames !== 'owner') requestRender();
           return;
         }
+        // Whole-set opacity multiplier only: GPU uniform on GPU icon sets,
+        // in-place colour/material alpha update on billboards, points, shapes
+        // and lines — never rebuilds geometry.
+        if (Object.keys(options).every((key) => key === 'alpha')) {
+          if (Object.is(options.alpha, spec.alpha)) return;
+          spec.alpha = options.alpha;
+          applySetAlpha(record);
+          requestRender();
+          return;
+        }
         // Refused, changing nothing, where icons on the GPU cannot take it
         // (all of them, for billboards told to recede, which go onto it).
         const toGpu =
@@ -1135,6 +1196,7 @@ export function createCesiumDraw({
           record.gpu.sync();
         }
         record.gpu?.restyle();
+        if (Object.hasOwn(options, 'alpha')) applySetAlpha(record);
         if (kind === 'models') modelSets.restyle(record);
         setsVersion += 1;
         showHosts(record);
@@ -1149,6 +1211,8 @@ export function createCesiumDraw({
         return spec.show !== false;
       },
       set show(value) {
+        const next = value !== false;
+        if ((spec.show !== false) === next) return;
         spec.show = value;
         showHosts(record);
         requestRender();
@@ -1159,6 +1223,8 @@ export function createCesiumDraw({
       dispose() {
         record.stopWarmAtlas?.();
         record.stopWarmAtlas = null;
+        record.gpu?.dispose?.();
+        record.gpu = null;
         if (record.host && !record.host.isDestroyed?.() && live())
           scene.primitives.remove(record.host);
         record.host = null;
@@ -1231,9 +1297,9 @@ export function createCesiumDraw({
         keep(list, given, ms);
         return result;
       };
-      handle.upsert = (list) => {
+      handle.upsert = (list, options) => {
         const { drawn, given, ms } = fixedNow(list);
-        const result = upsert(drawn);
+        const result = upsert(drawn, options);
         keep(list, given, ms);
         return result;
       };
@@ -1325,8 +1391,11 @@ export function createCesiumDraw({
   function promoteToGpu(record) {
     record.stopWarmAtlas?.();
     record.stopWarmAtlas = null;
+    record.gpu?.dispose?.();
     record.gpu = gpu.attach(record);
+    record.gpu.host.alpha = setAlphaOf(record);
     record.billboards = null;
+    record.dissolving = null;
     record.billboardHost = null;
     record.placed = [];
     // Icons on the GPU stay out of offscreen passes: height queries never
@@ -1338,15 +1407,52 @@ export function createCesiumDraw({
     if ((record.spec.drawOrder ?? 0) < 0) orderHosts(true);
   }
 
+  /**
+   * Whether `list` takes an icon set onto the GPU, the set then holding
+   * `held`: an item that needs the GPU (motion, true size, LOD images, pick
+   * proxies, views) always does; an item that only prefers it (an
+   * axis-turned icon) does when every held item can draw there and the GPU
+   * set would take them all (`gpu.check`, the shared atlas's room included),
+   * so a mixed set (a KML file with a hot-spot pin among headed ones) or one
+   * whose distinct images would overflow the atlas stays billboards whole
+   * rather than failing. A needed promotion still refuses what it cannot
+   * draw, as before.
+   */
+  function promotes(record, list, held) {
+    if (list.some((item) => gpu.needs(item, item.image))) return true;
+    if (
+      !list.some((item) => gpu.prefers(item)) ||
+      !held.every((item) => gpu.drawable(item))
+    )
+      return false;
+    try {
+      gpu.check(held, record.spec, record);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function onGpu(record, list, replacing = false, force = false) {
     if (record.kind !== 'icons') return false;
     if (
       !record.gpu &&
       !force &&
       !record.spec.recede &&
-      !list.some((item) => gpu.wants(item, item.image))
-    )
+      !promotes(
+        record,
+        list,
+        replacing ? list : [...record.items.values(), ...list],
+      )
+    ) {
+      // What it now holds no longer goes onto the GPU: a promotion still
+      // waiting on images is dropped, so it never warms them into the atlas.
+      if (replacing) {
+        record.stopWarmAtlas?.();
+        record.stopWarmAtlas = null;
+      }
       return false;
+    }
     gpu.check(list, record.spec, record);
     if (record.gpu) return true;
     if (!replacing) gpu.check(record.items.values(), record.spec, record);
@@ -1366,22 +1472,28 @@ export function createCesiumDraw({
       }
       if (existingState === 'loading' || incomingState === 'loading') {
         record.stopWarmAtlas ??= gpu.onAtlasChange(() => {
-          if (sets.get(record.spec.id) !== record || record.gpu || !live()) {
+          // Still the set to promote, and what it holds now still goes onto
+          // the GPU (and fits the shared atlas, for an optional promotion):
+          // checked before warming, so a set replaced meanwhile by one that
+          // does not never takes atlas slots.
+          const now = [...record.items.values()];
+          if (
+            sets.get(record.spec.id) !== record ||
+            record.gpu ||
+            !live() ||
+            !(record.spec.recede || promotes(record, now, now))
+          ) {
             record.stopWarmAtlas?.();
             record.stopWarmAtlas = null;
             return;
           }
-          const state = gpu.warmImages(record, record.items.values());
+          const state = gpu.warmImages(record, now);
           if (state === 'loading') return;
           record.stopWarmAtlas?.();
           record.stopWarmAtlas = null;
           if (state === 'failed') return;
-          if (
-            record.spec.recede ||
-            [...record.items.values()].some((item) =>
-              gpu.wants(item, item.image),
-            )
-          ) {
+          const held = [...record.items.values()];
+          if (record.spec.recede || promotes(record, held, held)) {
             gpu.check(record.items.values(), record.spec, record);
             promoteToGpu(record);
             record.gpu.sync();
@@ -1474,23 +1586,27 @@ export function createCesiumDraw({
   }
 
   /**
-   * Whether a line set draws beneath contact sprites and 3D models: lines at
-   * or below `TRAIL_DRAW_ORDER` with default blend (`blend === undefined`)
-   * route trails and orbital paths into the post-globe/3D-tile, pre-opaque
-   * pass (`'under'`), without touching ordinary negative-order shape outlines
-   * or explicit-blend line sets.
+   * Under-sprite blend for a line set with default blend (`blend === undefined`):
+   * - `drawOrder < CARTOGRAPHIC_BORDER_DRAW_ORDER`: `'under-casing'` (draws first
+   *   in `Pass.VOXELS`, beneath hairline borders)
+   * - `drawOrder < TRAIL_DRAW_ORDER`: `'under-base'` (draws in `Pass.VOXELS`
+   *   strictly behind trails and labels)
+   * - `drawOrder <= TRAIL_DRAW_ORDER`: `'under'` (trails and orbital paths,
+   *   after globe/3D tiles and before `Pass.OPAQUE` sprites and 3D models)
    */
-  const underSprites = (record) =>
-    record.kind === 'lines' &&
-    record.spec.blend === undefined &&
-    (record.spec.drawOrder ?? 0) <= TRAIL_DRAW_ORDER;
+  const underSpriteBlend = (record) => {
+    if (record.kind !== 'lines' || record.spec.blend !== undefined)
+      return undefined;
+    const order = record.spec.drawOrder ?? 0;
+    if (order < CARTOGRAPHIC_BORDER_DRAW_ORDER) return 'under-casing';
+    if (order < TRAIL_DRAW_ORDER) return 'under-base';
+    if (order <= TRAIL_DRAW_ORDER) return 'under';
+    return undefined;
+  };
 
   /** A set's host drawn in the set's `blend`, as it is each frame. */
   function blendSetHost(record, host) {
-    blendHost(
-      host,
-      () => record.spec.blend ?? (underSprites(record) ? 'under' : undefined),
-    );
+    blendHost(host, () => record.spec.blend ?? underSpriteBlend(record));
   }
 
   /**
@@ -1695,7 +1811,12 @@ export function createCesiumDraw({
   function cullHorizon() {
     cullOverlayLines();
     for (const record of sets.values()) {
-      if (!record.spec.horizonCull || !record.placed.length) continue;
+      if (
+        !record.spec.horizonCull ||
+        record.spec.show === false ||
+        !record.placed.length
+      )
+        continue;
       const horizon = horizonNow();
       if (!horizon) return;
       for (const placed of record.placed) {
@@ -1717,6 +1838,8 @@ export function createCesiumDraw({
   function cullOverlayLines() {
     let horizon;
     for (const record of sets.values()) {
+      // A batch takes the set's alpha once it is built.
+      if (record.overlayBatch) paintOverlayBatch(record);
       if (!record.overlayLines?.length) continue;
       horizon ??= horizonNow();
       for (const line of record.overlayLines) {
@@ -2042,6 +2165,16 @@ export function createCesiumDraw({
   }
 
   /**
+   * What an icon's billboard draws: its image as `iconImage` reads it, and
+   * for a view its flat fallback. A view draws on the GPU only: a set still
+   * drawing billboards while its images warm for the GPU draws the fallback
+   * until then, and an icon with none waits, undrawn.
+   */
+  function billboardImage(record, image) {
+    return iconImage(record, isViewRef(image) ? image.fallback : image);
+  }
+
+  /**
    * What a line pattern, a shape's fill or a quad draws: `toImage` of the
    * image, an atlas slot as the slot holds it when it is drawn (one not
    * registered is refused, as an image it cannot read).
@@ -2080,12 +2213,13 @@ export function createCesiumDraw({
     record.atlases = new Set();
     // Each drawn icon's billboard, in the order the collection draws them.
     record.billboards = new Map();
+    record.dissolving = new Set();
     record.billboardHost = host;
     // Every image loaded into the collection's texture atlas, which keeps
     // each until the collection goes.
     record.imageKeys = new Set();
     for (const item of record.items.values()) {
-      const image = iconImage(record, item.image);
+      const image = billboardImage(record, item.image);
       if (image !== undefined) addIcon(record, item, image);
     }
     replaceHost(record, host);
@@ -2114,23 +2248,211 @@ export function createCesiumDraw({
     );
   }
 
+  /** Whole-set opacity multiplier from `spec.alpha` and prefix dissolve in `[0, 1]`. */
+  function setAlphaOf(record) {
+    return clampUnit(record.spec.alpha) * clampUnit(record.prefixAlpha);
+  }
+
+  /**
+   * Apply `record.spec.alpha` in place across GPU icon uniforms, billboards,
+   * points, shapes (solid + clamped + outlines), and lines without rebuilding
+   * geometry.
+   */
+  function applySetAlpha(record) {
+    const setAlpha = setAlphaOf(record);
+    if (record.kind === 'icons') {
+      if (record.gpu) {
+        record.gpu.host.alpha = setAlpha;
+        return;
+      }
+      if (record.billboards) {
+        const nowMs = Date.now();
+        for (const [id, entry] of record.billboards) {
+          const item = record.items.get(id);
+          if (!item) continue;
+          entry.billboard.color = toColor(
+            item.color,
+            (item.alpha ?? 1) *
+              Math.min(1, Math.max(0, item.focus ?? 1)) *
+              billboardDissolveAlpha(item, nowMs) *
+              setAlpha,
+          );
+        }
+      }
+      if (record.clusterHost && !record.clusterHost.isDestroyed?.()) {
+        for (let i = 0; i < record.clusterHost.length; i++) {
+          record.clusterHost.get(i).color =
+            Cesium.Color.WHITE.withAlpha(setAlpha);
+        }
+      }
+      return;
+    }
+    if (record.kind === 'points' && record.patchable) {
+      for (const [id, entry] of record.patchable) {
+        const item = record.items.get(id);
+        if (!item) continue;
+        if (entry.dot === undefined) {
+          entry.primitive.color = toColor(item.color, setAlpha);
+          entry.primitive.outlineColor = toColor(
+            item.outlineColor ?? [0, 0, 0, 0],
+            setAlpha,
+          );
+          syncPointShown(record, entry.placed, item);
+        } else {
+          entry.primitive.color = Cesium.Color.WHITE.withAlpha(setAlpha);
+        }
+      }
+      return;
+    }
+    if (record.kind === 'shapes') {
+      const nowMs = performance.now();
+      for (const part of record.solidParts?.values() ?? []) {
+        paintSolid(
+          part,
+          part.pulse ? pulseAlpha(part.pulse, nowMs) : null,
+          setAlpha,
+        );
+      }
+      for (const parts of [record.shapeParts, record.retiringShapeParts]) {
+        for (const part of parts?.values() ?? []) {
+          const ground = part.ground;
+          const imageFill =
+            typeof part.look.fill === 'object' &&
+            !Array.isArray(part.look.fill);
+          if (ground && !ground.isDestroyed()) {
+            if (imageFill) {
+              const a =
+                (part.pulse ? pulseAlpha(part.pulse, nowMs) : 1) * setAlpha;
+              ground.appearance.material.uniforms.color =
+                Cesium.Color.WHITE.withAlpha(a);
+            } else if (part.look.fill) {
+              const base = baseColour(part, part.look.fill);
+              const colour = base.withAlpha(
+                (part.pulse ? pulseAlpha(part.pulse, nowMs) : base.alpha) *
+                  setAlpha,
+              );
+              if (ground.ready) {
+                colourOn(ground, part.id, colour);
+                part.pendingColour = undefined;
+              } else {
+                part.pendingColour = colour;
+              }
+            }
+          }
+          if (part.look.outline) {
+            const baseOutline = baseColour(part, part.look.outline);
+            const outlineColour = baseOutline.withAlpha(
+              (part.pulse ? pulseAlpha(part.pulse, nowMs) : baseOutline.alpha) *
+                setAlpha,
+            );
+            for (const line of part.outlineOverlay ?? []) {
+              if (line.isDestroyed()) continue;
+              styleMaterial(line.appearance.material).uniforms.color =
+                outlineColour;
+              styleMaterial(line.depthFailAppearance.material).uniforms.color =
+                outlineColour;
+            }
+            const outline = part.outlineGround;
+            if (outline && !outline.isDestroyed()) {
+              styleMaterial(outline.appearance.material).uniforms.color =
+                outlineColour;
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (record.kind === 'lines' && record.lineParts) {
+      paintOverlayBatch(record);
+      for (const [id, part] of record.lineParts) {
+        const item = record.items.get(id);
+        if (!item) continue;
+        if (part.polyline?.material && item.style?.kind !== 'pattern')
+          paintLine(part.polyline.material, item.style, setAlpha);
+        if (part.material && item.style?.kind !== 'pattern')
+          paintLine(part.material, item.style, setAlpha);
+        if (part.deep && !part.deep.isDestroyed?.()) {
+          if (part.deep.appearance?.material && item.style?.kind !== 'pattern')
+            paintLine(part.deep.appearance.material, item.style, setAlpha);
+          const depthStyle =
+            item.depthFail ?? (part.overlaid ? item.style : null);
+          if (
+            part.deep.depthFailAppearance?.material &&
+            depthStyle &&
+            depthStyle.kind !== 'pattern'
+          )
+            paintLine(
+              part.deep.depthFailAppearance.material,
+              depthStyle,
+              setAlpha,
+            );
+        }
+        if (
+          part.batched &&
+          !part.batched.isDestroyed?.() &&
+          part.batched.appearance?.material &&
+          item.style?.kind !== 'pattern'
+        ) {
+          paintLine(part.batched.appearance.material, item.style, setAlpha);
+        }
+        for (const piece of part.pieces ?? []) {
+          if (piece?.material && item.style?.kind !== 'pattern') {
+            paintLine(
+              piece.material,
+              pieceStyle(item, piece.j ?? 0, piece.last ?? true),
+              setAlpha,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /** Whether a billboard item currently carries a wall-clock dissolve. */
+  const hasBillboardDissolve = (item) =>
+    Boolean(
+      item?.dissolve &&
+      item.dissolve.durationMs > 0 &&
+      Number.isFinite(item.dissolve.startedAtMs),
+    );
+
   /** Advance active wall-clock dissolves on non-GPU billboard sets each frame. */
   function runBillboardDissolves() {
     let active = false;
-    const nowMs = Date.now();
+    let nowMs = 0;
     for (const record of sets.values()) {
-      if (record.kind !== 'icons' || !record.billboards || record.gpu) continue;
-      for (const [id, entry] of record.billboards) {
+      if (
+        record.kind !== 'icons' ||
+        !record.billboards ||
+        record.gpu ||
+        !record.dissolving?.size
+      )
+        continue;
+      if (!nowMs) nowMs = Date.now();
+      const setAlpha = setAlphaOf(record);
+      for (const id of record.dissolving) {
+        const entry = record.billboards.get(id);
         const item = record.items.get(id);
         const d = item?.dissolve;
-        if (!d || !(d.durationMs > 0) || !Number.isFinite(d.startedAtMs))
+        if (
+          !entry ||
+          !d ||
+          !(d.durationMs > 0) ||
+          !Number.isFinite(d.startedAtMs)
+        ) {
+          record.dissolving.delete(id);
           continue;
+        }
         const alpha = billboardDissolveAlpha(item, nowMs);
         entry.billboard.color = toColor(
           item.color,
-          (item.alpha ?? 1) * Math.min(1, Math.max(0, item.focus ?? 1)) * alpha,
+          (item.alpha ?? 1) *
+            Math.min(1, Math.max(0, item.focus ?? 1)) *
+            alpha *
+            setAlpha,
         );
         if (nowMs < d.startedAtMs + d.durationMs) active = true;
+        else record.dissolving.delete(id);
       }
     }
     return active;
@@ -2147,7 +2469,8 @@ export function createCesiumDraw({
         item.color,
         (item.alpha ?? 1) *
           Math.min(1, Math.max(0, item.focus ?? 1)) *
-          billboardDissolveAlpha(item),
+          billboardDissolveAlpha(item) *
+          setAlphaOf(record),
       ),
       verticalOrigin: ANCHORS[item.anchor ?? 'center'],
       disableDepthTestDistance: item.disableDepthTest ?? 0,
@@ -2354,6 +2677,7 @@ export function createCesiumDraw({
       // What it is drawn as, for `patchIcon`'s quick path.
       style: iconStyleOf(record, item),
     });
+    if (hasBillboardDissolve(item)) record.dissolving?.add(item.id);
   }
 
   /**
@@ -2363,6 +2687,8 @@ export function createCesiumDraw({
    * Cesium's entities do.
    */
   function patchIcon(record, entry, item, image) {
+    if (hasBillboardDissolve(item)) record.dissolving?.add(item.id);
+    else record.dissolving?.delete(item.id);
     const { billboard, placed } = entry;
     // Drawn as it was but for where it is: only that is written, so a set
     // whose icons move every frame costs little more than the moves.
@@ -2454,9 +2780,12 @@ export function createCesiumDraw({
         record.items.set(list[i].id, list[i]);
         patchIcon(record, entries[i], list[i], images[i]);
       }
-    // Held only for this pass: what it looked up is let go.
-    entries.fill(undefined, 0, n);
-    images.fill(undefined, 0, n);
+    // Held only for this pass: what it looked up is let go. A loop, not
+    // `fill`: on Node 26.14 `fill` gives each list a new backing store.
+    for (let i = 0; i < n; i++) {
+      entries[i] = undefined;
+      images[i] = undefined;
+    }
     return ok;
   }
 
@@ -2492,7 +2821,7 @@ export function createCesiumDraw({
     const images = new Map();
     for (const id of touched) {
       const item = record.items.get(id);
-      if (item) images.set(id, iconImage(record, item.image));
+      if (item) images.set(id, billboardImage(record, item.image));
     }
     if (record.items.size === 0) return false;
     const keeps = (id) =>
@@ -2545,6 +2874,7 @@ export function createCesiumDraw({
       if (!keeps(id)) {
         host.remove(entry.billboard);
         drawn.delete(id);
+        record.dissolving?.delete(id);
         gone.add(entry.billboard);
       }
     if (gone.size) {
@@ -2571,8 +2901,6 @@ export function createCesiumDraw({
     let dots = null;
     for (const item of record.items.values()) {
       const position = toCartesian(item.pos);
-      // An empty range shows it nowhere.
-      const show = item.show !== false && displayable(item.displayRange);
       const heightReference = heightReferenceOf(
         item.height,
         record.spec.clampTo,
@@ -2581,11 +2909,13 @@ export function createCesiumDraw({
         points ??= new Cesium.PointPrimitiveCollection({
           blendOption: pointBlendOf(record.spec.blend),
         });
-        addPoint(record, points, item, position, show);
+        addPoint(record, points, item, position);
         continue;
       }
       // Point primitives cannot follow the ground.
       dots ??= new Cesium.BillboardCollection({ scene });
+      // An empty range shows it nowhere.
+      const show = item.show !== false && displayable(item.displayRange);
       const primitive = addDot(dots, item, {
         position,
         heightReference,
@@ -2617,31 +2947,44 @@ export function createCesiumDraw({
       host.add(dots);
     }
     replaceHost(record, host);
+    if (setAlphaOf(record) < 1) applySetAlpha(record);
   }
 
   /** Draw an unclamped point item on `points`, the set's collection. */
-  function addPoint(record, points, item, position, show) {
+  function addPoint(record, points, item, position) {
     const primitive = points.add({
       position,
-      ...pointLook(item),
-      show,
+      ...pointLook(item, setAlphaOf(record)),
       id: pickId(record, item),
     });
+    const placed = place(record, primitive, position, true);
+    syncPointShown(record, placed, item);
     record.patchable ??= new Map();
     record.patchable.set(item.id, {
       primitive,
-      placed: place(record, primitive, position, show),
+      placed,
       at: placeOf(item),
       look: pointLookOf(item),
     });
   }
 
+  // Cesium packs visibility into a separate vertex attribute. Restoring only
+  // the colours after both alphas reached zero can leave that attribute hidden.
+  function syncPointShown(record, placed, item) {
+    const point = placed.primitive;
+    placed.shown =
+      item.show !== false &&
+      displayable(item.displayRange) &&
+      (point.color.alpha !== 0 || point.outlineColor.alpha !== 0);
+    point.show = shownNow(record, placed);
+  }
+
   /** How a point primitive draws an unclamped point item. */
-  function pointLook(item) {
+  function pointLook(item, setAlpha = 1) {
     return {
       pixelSize: item.pixelSize,
-      color: toColor(item.color),
-      outlineColor: toColor(item.outlineColor ?? [0, 0, 0, 0]),
+      color: toColor(item.color, setAlpha),
+      outlineColor: toColor(item.outlineColor ?? [0, 0, 0, 0], setAlpha),
       outlineWidth: item.outlineWidth ?? 0,
       disableDepthTestDistance: item.disableDepthTest ?? 0,
       scaleByDistance: nearFarOf(item.scaleByDistance),
@@ -2655,8 +2998,11 @@ export function createCesiumDraw({
   // so a set moving every point each frame makes nothing new for the look.
   const LOOK = [
     ['pixelSize', (item) => item.pixelSize],
-    ['color', (item) => toColor(item.color)],
-    ['outlineColor', (item) => toColor(item.outlineColor ?? [0, 0, 0, 0])],
+    ['color', (item, setAlpha) => toColor(item.color, setAlpha)],
+    [
+      'outlineColor',
+      (item, setAlpha) => toColor(item.outlineColor ?? [0, 0, 0, 0], setAlpha),
+    ],
     ['outlineWidth', (item) => item.outlineWidth ?? 0],
     ['disableDepthTestDistance', (item) => item.disableDepthTest ?? 0],
     ['scaleByDistance', (item) => nearFarOf(item.scaleByDistance)],
@@ -2736,11 +3082,11 @@ export function createCesiumDraw({
   }
 
   /** Set the members of a point's look whose item values changed. */
-  function patchLook(was, item) {
+  function patchLook(was, item, setAlpha = 1) {
     for (let i = 0; i < LOOK.length; i++) {
       const value = item[LOOK_FROM[i]];
       if (sameLookValue(was.look[i], value)) continue;
-      was.primitive[LOOK[i][0]] = LOOK[i][1](item);
+      was.primitive[LOOK[i][0]] = LOOK[i][1](item, setAlpha);
       was.look[i] = lookCopy(value);
     }
   }
@@ -2854,12 +3200,9 @@ export function createCesiumDraw({
     }
     for (const item of list) {
       const was = patchable.get(item.id);
-      const show = item.show !== false && displayable(item.displayRange);
       if (!was) {
         const position = toCartesian(item.pos);
-        addPoint(record, record.pointHost, item, position, show);
-        const placed = patchable.get(item.id).placed;
-        placed.primitive.show = shownNow(record, placed);
+        addPoint(record, record.pointHost, item, position);
         continue;
       }
       if (movedFrom(was.at, item)) {
@@ -2867,16 +3210,19 @@ export function createCesiumDraw({
         toCartesianInto(item.pos, was.placed.position);
         was.primitive.position = was.placed.position;
       }
-      if (was.dot === undefined) patchLook(was, item);
-      else {
+      if (was.dot === undefined) {
+        patchLook(was, item, setAlphaOf(record));
+        syncPointShown(record, was.placed, item);
+      } else {
         was.primitive.distanceDisplayCondition = displayConditionOf(
           item.displayRange,
         );
         was.primitive.disableDepthTestDistance = item.disableDepthTest ?? 0;
+        was.placed.shown =
+          item.show !== false && displayable(item.displayRange);
+        was.primitive.show = shownNow(record, was.placed);
       }
       was.primitive.id.meta = item.meta;
-      was.placed.shown = show;
-      was.primitive.show = shownNow(record, was.placed);
     }
     return added ? POINTS_ADDED : POINTS_KEPT;
   }
@@ -3319,6 +3665,153 @@ export function createCesiumDraw({
   const drawable = (positions) =>
     positions.length >= 2 &&
     positions.some((p) => !Cesium.Cartesian3.equals(p, positions[0]));
+
+  /**
+   * Whether a broken overlaid line can batch all of its runs into a single
+   * `Cesium.Primitive` (one draw call per spatial bucket instead of one per
+   * ring/run): static, solid, Earth-fixed, unpicked `clampTo: 'overlay'` lines.
+   */
+  const canBatchOverlayRuns = (record, item) =>
+    item.overlaid === true &&
+    record.spec.pickable === false &&
+    item.frame !== 'inertial' &&
+    item.style.kind === 'solid' &&
+    !item.style.outline &&
+    !segmented(item) &&
+    !revealed(item) &&
+    !aged(item) &&
+    broken(item);
+
+  /**
+   * Build one `Cesium.Primitive` holding every drawable run of a broken
+   * overlaid line item, with horizon-culled `overlayLineAppearance` and
+   * matching `depthFailAppearance` so the set draws in one command per bucket.
+   */
+  function batchedOverlayLine(record, item, id) {
+    const points = linePositions({ ...item, mode: '3d' });
+    if (points.length < 2) return null;
+    const spans = pieceSpans(item, points.length, false);
+    const instances = [];
+    for (let i = 0; i < spans.length; i++) {
+      const run = points.slice(spans[i].a, spans[i].b + 1);
+      if (!drawable(run)) continue;
+      instances.push(
+        new Cesium.GeometryInstance({
+          geometry: new Cesium.PolylineGeometry({
+            positions: run,
+            width: item.widthPx,
+            vertexFormat: Cesium.PolylineMaterialAppearance.VERTEX_FORMAT,
+            arcType: Cesium.ArcType.GEODESIC,
+          }),
+          id,
+        }),
+      );
+    }
+    if (!instances.length) return null;
+    const material = lineMaterial(record, item.style);
+    const depthMaterial = lineMaterial(record, item.depthFail ?? item.style);
+    return new Cesium.Primitive({
+      geometryInstances: instances,
+      appearance: overlayLineAppearance(material),
+      depthFailAppearance: overlayLineAppearance(depthMaterial),
+      show: item.show !== false,
+      asynchronous: false,
+      allowPicking: false,
+    });
+  }
+
+  /**
+   * Whether a line drawn over the surface for a draped one (`overlayLine`)
+   * can draw in a set's batch of them (`overlayBatch`): one solid colour,
+   * the same where the surface hides it, not revealed, fading or in runs.
+   */
+  const overlayBatchable = (item) =>
+    item.overlaid === true &&
+    item.frame !== 'inertial' &&
+    item.style.kind === 'solid' &&
+    !item.style.outline &&
+    item.depthFail?.kind === 'solid' &&
+    !revealed(item) &&
+    !aged(item) &&
+    !segmented(item) &&
+    !broken(item);
+
+  /**
+   * A set's plain lines drawn over the surface, in one primitive: each line
+   * an instance under its pick id, in its colour (times the set's alpha)
+   * where the surface hides it too, and its fragments past the horizon
+   * dropped (`overlayColorAppearance`). Built at once, as `depthFailLine`
+   * builds one line. Null when none makes a line.
+   */
+  function overlayBatch(record, entries) {
+    const alpha = setAlphaOf(record);
+    const instances = [];
+    for (const { item, part } of entries) {
+      part.overlayBatch = null;
+      const positions = linePositions(item);
+      if (!drawable(positions)) continue;
+      const color = Cesium.ColorGeometryInstanceAttribute.fromColor(
+        toColor(item.style.color, alpha),
+      );
+      instances.push(
+        new Cesium.GeometryInstance({
+          geometry: new Cesium.PolylineGeometry({
+            positions,
+            width: item.widthPx,
+            vertexFormat: Cesium.PolylineColorAppearance.VERTEX_FORMAT,
+            // As `depthFailLine` draws a line drawn for a draped one.
+            arcType: Cesium.ArcType.GEODESIC,
+          }),
+          attributes: {
+            color,
+            depthFailColor: color,
+            show: new Cesium.ShowGeometryInstanceAttribute(item.show !== false),
+          },
+          id: part.id,
+        }),
+      );
+    }
+    if (!instances.length) return null;
+    const primitive = new Cesium.Primitive({
+      geometryInstances: instances,
+      appearance: overlayColorAppearance(),
+      depthFailAppearance: overlayColorAppearance(),
+      asynchronous: false,
+      // A set that never picks keeps these out of the pick pass too.
+      allowPicking: record.spec.pickable !== false,
+    });
+    for (const { part } of entries) part.overlayBatch = primitive;
+    record.overlayBatchAlpha = alpha;
+    return primitive;
+  }
+
+  /**
+   * Give a set's batch of overlay lines the set's alpha now, once it is
+   * built (its instances' colours are written only then).
+   */
+  function paintOverlayBatch(record) {
+    const batch = record.overlayBatch;
+    if (!batch || batch.isDestroyed() || !batch.ready) return;
+    const alpha = setAlphaOf(record);
+    if (record.overlayBatchAlpha === alpha) return;
+    record.overlayBatchAlpha = alpha;
+    for (const [id, part] of record.lineParts ?? []) {
+      if (part.overlayBatch !== batch) continue;
+      const raw = record.items.get(id);
+      const attributes = raw && batch.getGeometryInstanceAttributes(part.id);
+      if (!attributes) continue;
+      const item = overlaidLine(record, raw);
+      const color = toColor(item.style.color, alpha);
+      attributes.color = Cesium.ColorGeometryInstanceAttribute.toValue(
+        color,
+        attributes.color,
+      );
+      attributes.depthFailColor = Cesium.ColorGeometryInstanceAttribute.toValue(
+        color,
+        attributes.depthFailColor,
+      );
+    }
+  }
 
   /**
    * A line not draped that has a `depthFail` style: a primitive of its own,
@@ -3766,15 +4259,26 @@ export function createCesiumDraw({
    * positions, in its colour where the surface hides it (so it draws over
    * the surface), as one colour where it had segments of its own. One with
    * segments runs from its first shown segment to its last, and is hidden
-   * with none shown.
+   * with none shown. A dashed one with `preserveDashOnDepthFail` keeps its
+   * dash where the surface hides it (a ring over mountains or 3D tiles);
+   * every other one is solid there.
    */
   function overlayLine(item) {
     if (item.mode !== 'draped') return item;
-    const { segmentColors, segmentShow, clampTo, ...rest } = item;
+    const {
+      segmentColors,
+      segmentShow,
+      clampTo,
+      preserveDashOnDepthFail,
+      ...rest
+    } = item;
     const line = {
       ...rest,
       mode: '3d',
-      depthFail: { kind: 'solid', color: item.style.color },
+      depthFail:
+        preserveDashOnDepthFail === true && item.style.kind === 'dash'
+          ? item.style
+          : { kind: 'solid', color: item.style.color },
       overlaid: true,
     };
     if (segmentShow?.length) {
@@ -3812,10 +4316,15 @@ export function createCesiumDraw({
     // An aged one may have new times: built anew.
     if (!item.overlaid || !deep || revealed(item) || aged(item)) return false;
     if (!flatEquals(item.positions, part.overlayFrom)) return false;
-    // Only its colour may have changed (`patchLines` checked its look).
-    paintLine(deep.appearance.material, item.style);
-    styleMaterial(deep.depthFailAppearance.material).uniforms.color = toColor(
-      item.style.color,
+    if (part.batchedRuns && !sameList(item.breaks, part.breaksFrom))
+      return false;
+    // Only its colour/show may have changed (`patchLines` checked its look).
+    const alpha = setAlphaOf(record);
+    paintLine(deep.appearance.material, item.style, alpha);
+    paintLine(
+      deep.depthFailAppearance.material,
+      item.depthFail ?? item.style,
+      alpha,
     );
     const line = record.overlayLines.find((entry) => entry.part === part);
     if (line) line.shown = item.show !== false;
@@ -3824,8 +4333,15 @@ export function createCesiumDraw({
   }
 
   /** An overlay line's look but its colours (its depth-fail style is its
-   *  colour too). */
-  const overlayShape = (item) => lineLook({ ...item, depthFail: null }, true);
+   *  colour too, solid or, kept dashed, its dash). */
+  const overlayShape = (item) =>
+    lineLook(
+      {
+        ...item,
+        depthFail: item.depthFail?.kind === 'dash' ? { kind: 'dash' } : null,
+      },
+      true,
+    );
 
   /** Stop tracking a line no longer drawn over the surface for a draped
    *  one. */
@@ -3857,10 +4373,10 @@ export function createCesiumDraw({
    * evenly spread, and between each two the point on the surface's curve
    * halfway (so a long arc under the eye is not taken as past the horizon).
    */
-  function overlayEnds(positions) {
+  function overlayEnds(positions, maxPicks = 16) {
     const all = linePositions({ positions });
     if (!all.length) return [];
-    const picks = Math.min(all.length, 16);
+    const picks = Math.min(all.length, maxPicks);
     const probes = [];
     let previous = null;
     for (let k = 0; k < picks; k++) {
@@ -3913,6 +4429,19 @@ export function createCesiumDraw({
     const items = [...record.items.values()].map((item) =>
       overlaidLine(record, item),
     );
+    // Many plain lines clamped as an overlay draw in one primitive
+    // (`overlayBatch`), not one each. Draped lines drawn over the surface
+    // only because the scene cannot drape keep a primitive each, patched in
+    // place.
+    const asOverlay = new Set();
+    for (const item of record.items.values())
+      if ((item.clampTo ?? record.spec.clampTo) === 'overlay')
+        asOverlay.add(item.id);
+    const batches = (item) => asOverlay.has(item.id) && overlayBatchable(item);
+    const batchOverlay =
+      items.reduce((n, item) => n + (batches(item) ? 1 : 0), 0) >=
+      OVERLAY_BATCH_MIN;
+    const overlayBatched = [];
     record.overlayLines = [];
     const polylines = new Cesium.PolylineCollection();
     // Lines in the inertial frame, turned with the sky each frame.
@@ -3941,6 +4470,28 @@ export function createCesiumDraw({
     const groundPieces = [];
     record.inertialPieces = [];
     for (const item of items) {
+      if (canBatchOverlayRuns(record, item)) {
+        deep ??= new Cesium.PrimitiveCollection();
+        const id = pickId(record, item);
+        const primitive = batchedOverlayLine(record, item, id);
+        if (primitive) deep.add(primitive);
+        const part = {
+          look: lineLook(item),
+          id,
+          deep: primitive,
+          overlaid: true,
+          batchedRuns: true,
+          overlayFrom: flatPositions(item.positions),
+          breaksFrom: item.breaks ? Array.from(item.breaks) : undefined,
+          overlayShape: overlayShape(item),
+        };
+        parts.set(item.id, part);
+        // Batched multi-run buckets rely on Cesium's BoundingSphere frustum
+        // culling plus `overlayLineAppearance`'s per-fragment ellipsoid
+        // horizon discard (never coarse 16/32-point endpoint probes that could
+        // falsely cull a visible run inside a broad bucket).
+        continue;
+      }
       if (piecewise(item)) {
         if (item.mode !== 'draped') pieces ??= new Cesium.PrimitiveCollection();
         parts.set(
@@ -3974,7 +4525,11 @@ export function createCesiumDraw({
           draped.get(clampTo).push(...instances);
           continue;
         }
-        if (item.style.kind === 'glow' && !revealed(item) && !aged(item)) {
+        if (
+          (item.style.kind === 'glow' || item.style.kind === 'flow') &&
+          !revealed(item) &&
+          !aged(item)
+        ) {
           if (!glows.has(part.look)) glows.set(part.look, []);
           glows.get(part.look).push({ item, part });
           continue;
@@ -3987,6 +4542,17 @@ export function createCesiumDraw({
         draped.get(clampTo).push(drapedInstance(item, part, true));
         continue;
       }
+      if (batchOverlay && batches(item)) {
+        const part = {
+          look: lineLook(item),
+          id: pickId(record, item),
+          // Its batch, once built.
+          overlayBatch: null,
+        };
+        parts.set(item.id, part);
+        overlayBatched.push({ item, part });
+        continue;
+      }
       if (item.depthFail) {
         deep ??= new Cesium.PrimitiveCollection();
         const id = pickId(record, item);
@@ -3994,6 +4560,7 @@ export function createCesiumDraw({
         if (primitive) deep.add(primitive);
         const part = { look: lineLook(item), id, deep: primitive };
         if (item.overlaid) {
+          part.overlaid = true;
           part.overlayFrom = flatPositions(item.positions);
           part.overlayShape = overlayShape(item);
         }
@@ -4061,6 +4628,13 @@ export function createCesiumDraw({
     // Lines in the collection that can settle into a static batch draw
     // beside it once they do.
     const settling = items.some(settles);
+    record.overlayBatch = overlayBatched.length
+      ? overlayBatch(record, overlayBatched)
+      : null;
+    if (record.overlayBatch) {
+      deep ??= new Cesium.PrimitiveCollection();
+      deep.add(record.overlayBatch);
+    }
     if (deep || settling || inertial || pieces) {
       own = new Cesium.PrimitiveCollection();
       own.add(polylines);
@@ -4079,7 +4653,9 @@ export function createCesiumDraw({
     record.settleStage = SETTLE_SHORT;
     if (!draped.size && !glows.size && !alone.length && !groundPieces.length) {
       noteFlows(record);
-      return replaceHost(record, own);
+      replaceHost(record, own);
+      if (setAlphaOf(record) < 1) applySetAlpha(record);
+      return;
     }
     // Draped lines drape as the entities' clamped polylines do.
     const byClamp = new Map();
@@ -4100,6 +4676,10 @@ export function createCesiumDraw({
       }
     for (const lines of glows.values()) {
       const [{ item, part: first }] = lines;
+      if (item.style.kind === 'flow' && lines.length === 1) {
+        alone.push(lines[0]);
+        continue;
+      }
       const material = lineMaterial(record, item.style);
       const primitive = new Cesium.GroundPolylinePrimitive({
         geometryInstances: lines.map(({ item, part }) =>
@@ -4125,6 +4705,7 @@ export function createCesiumDraw({
     ground.push(...groundPieces);
     noteFlows(record);
     replaceHost(record, collect(own, ground), ground, own);
+    if (setAlphaOf(record) < 1) applySetAlpha(record);
   }
 
   /**
@@ -4149,13 +4730,21 @@ export function createCesiumDraw({
         : { ...style, color: undefined };
 
   /** Give a line's material its style's colours, its outline's too. */
-  function paintLine(material, style) {
+  function paintLine(material, style, alpha = 1) {
     material = styleMaterial(material);
-    material.uniforms.color = toColor(style.color);
+    material.uniforms.color = toColor(style.color, alpha);
     if (style.outline && 'outlineColor' in material.uniforms)
-      material.uniforms.outlineColor = toColor(style.outline.color);
-    if (style.kind === 'split' && 'splitAt' in material.uniforms)
-      Object.assign(material.uniforms, splitUniforms(style));
+      material.uniforms.outlineColor = toColor(style.outline.color, alpha);
+    if (style.kind === 'split' && 'splitAt' in material.uniforms) {
+      const uniforms = splitUniforms(style);
+      if (alpha < 1) {
+        uniforms.color = uniforms.color.withAlpha(uniforms.color.alpha * alpha);
+        uniforms.behind = uniforms.behind.withAlpha(
+          uniforms.behind.alpha * alpha,
+        );
+      }
+      Object.assign(material.uniforms, uniforms);
+    }
   }
 
   /**
@@ -4399,7 +4988,7 @@ export function createCesiumDraw({
    * anew in the frame it moves (`drapedPatchable`). False, changing
    * nothing, otherwise.
    */
-  function patchLines(record, list) {
+  function patchLines(record, list, shouldRequest = true) {
     const parts = record.lineParts;
     if (record.kind !== 'lines' || !parts) return false;
     // Draped lines drawn over the surface (`overlaidLine`) are patched as
@@ -4414,6 +5003,8 @@ export function createCesiumDraw({
     for (const item of list) {
       const was = parts.get(item.id);
       if (!was) return false;
+      // A batch of overlay lines is built anew when any of them changes.
+      if (was.overlayBatch !== undefined) return false;
       // A pieced line takes new colours, shows and meta in place; anything
       // else about it is built anew.
       if (was.pieces) {
@@ -4475,7 +5066,7 @@ export function createCesiumDraw({
         continue;
       }
       if (was.polyline || was.parked || was.batched) {
-        patchUndraped(record, was, item, looks[k]);
+        patchUndraped(record, was, item, looks[k], shouldRequest);
         continue;
       }
       if (was.look !== looks[k] && was.deep === undefined) {
@@ -4496,10 +5087,33 @@ export function createCesiumDraw({
           dropFlow(record, old.appearance.material, item.style);
           dropFlow(record, old.depthFailAppearance.material, item.style);
         }
-        was.deep = depthFailLine(record, item, was.id);
-        if (was.deep) deep.add(was.deep);
+        const batched = canBatchOverlayRuns(record, item);
+        was.deep = batched
+          ? batchedOverlayLine(record, item, was.id)
+          : depthFailLine(record, item, was.id);
+        was.batchedRuns = batched;
+        was.breaksFrom =
+          batched && item.breaks ? Array.from(item.breaks) : undefined;
+        if (was.deep) {
+          deep.add(was.deep);
+          const alpha = setAlphaOf(record);
+          if (alpha < 1) {
+            paintLine(was.deep.appearance.material, item.style, alpha);
+            if (was.deep.depthFailAppearance?.material) {
+              paintLine(
+                was.deep.depthFailAppearance.material,
+                item.depthFail ?? (item.overlaid ? item.style : null),
+                alpha,
+              );
+            }
+          }
+        }
         if (old) deep.remove(old);
-        if (item.overlaid) overlayMoved(record, was, item);
+        if (batched) {
+          was.overlayFrom = flatPositions(item.positions);
+          was.overlayShape = overlayShape(item);
+          overlayLeft(record, was);
+        } else if (item.overlaid) overlayMoved(record, was, item);
         else if (was.overlayFrom) overlayLeft(record, was);
         continue;
       }
@@ -4623,7 +5237,7 @@ export function createCesiumDraw({
    * moves, or whose colour leaves its batch's pass, leaves the batch,
    * hidden there, for the collection, until the set settles again.
    */
-  function patchUndraped(record, was, item, look) {
+  function patchUndraped(record, was, item, look, shouldRequest = true) {
     const show = item.show !== false;
     // The polyline's pick id and the batch instance's are this one.
     was.id.meta = item.meta;
@@ -4667,7 +5281,7 @@ export function createCesiumDraw({
         was.home.remove(was.polyline);
         was.polyline = null;
         was.reveal = null;
-        requestRender();
+        if (shouldRequest) requestRender();
       }
       was.parked = true;
       return;
@@ -4675,7 +5289,7 @@ export function createCesiumDraw({
     if (was.parked) {
       // Back in the collection, as it now is.
       Object.assign(was, addPolyline(record, was.home, item, was.id));
-      requestRender();
+      if (shouldRequest) requestRender();
       return;
     }
     // Only a change a batch would draw unsettles the set: a show is taken
@@ -5263,12 +5877,14 @@ export function createCesiumDraw({
       if (Number.isFinite(h)) return h;
     }
     if (clampTo !== 'terrain' && scene.sampleHeightSupported) {
+      holdFrameCredits(scene);
       try {
         const h = scene.sampleHeight(at);
         if (Number.isFinite(h)) return h;
       } catch {
         // No depth to sample in this scene: the ellipsoid.
       } finally {
+        releaseFrameCredits(scene);
         restoreFrameCamera(scene);
       }
     }
@@ -5957,17 +6573,18 @@ export function createCesiumDraw({
 
   /**
    * Write an unclamped shape's colours where it draws: its own, or with
-   * `alpha` (a pulse's) in place of theirs. A primitive not yet ready
-   * takes them when it is (`runPulses`, or its next patch).
+   * `alpha` (a pulse's) in place of theirs, scaled by `setAlpha`. A primitive
+   * not yet ready takes them when it is (`runPulses`, or its next patch).
    */
-  function paintSolid(part, alpha) {
+  function paintSolid(part, alpha, setAlpha = 1) {
     const look = part.look;
     // Primitives copy the colour they are given; polylines keep theirs.
     const tint = (colour, result) => {
       const base = baseColour(part, colour);
-      return alpha === null
+      const nextAlpha = (alpha === null ? base.alpha : alpha) * setAlpha;
+      return nextAlpha === base.alpha && alpha === null
         ? Cesium.Color.clone(base, result)
-        : base.withAlpha(alpha, result);
+        : base.withAlpha(nextAlpha, result);
     };
     if (
       look.fill &&
@@ -5979,7 +6596,7 @@ export function createCesiumDraw({
     // An image fill pulses through its material's colour, white at rest.
     if (part.image)
       part.image.material.uniforms.color = Cesium.Color.WHITE.withAlpha(
-        alpha ?? 1,
+        (alpha ?? 1) * setAlpha,
       );
     if (look.outline) {
       if (part.outline?.ready && !part.outline.isDestroyed())
@@ -6014,6 +6631,7 @@ export function createCesiumDraw({
     for (const record of sets.values()) {
       if (record.kind !== 'shapes' || record.spec.show === false) continue;
       if (!record.mayPulse && !record.retiring) continue;
+      const setAlpha = setAlphaOf(record);
       for (const part of record.solidParts?.values() ?? []) {
         if (!part.pulse || !part.show) continue;
         // Only what it draws pulses: a shape with nothing drawn asks for
@@ -6022,7 +6640,7 @@ export function createCesiumDraw({
         if (!live(part.fill) && !live(part.outline) && !part.rings.length)
           continue;
         pulsing = true;
-        paintSolid(part, pulseAlpha(part.pulse, now));
+        paintSolid(part, pulseAlpha(part.pulse, now), setAlpha);
       }
       for (const parts of [record.shapeParts, record.retiringShapeParts])
         for (const part of parts?.values() ?? []) {
@@ -6036,7 +6654,9 @@ export function createCesiumDraw({
             // its material's colour.
             pulsing = true;
             ground.appearance.material.uniforms.color =
-              Cesium.Color.WHITE.withAlpha(pulseAlpha(part.pulse, now));
+              Cesium.Color.WHITE.withAlpha(
+                pulseAlpha(part.pulse, now) * setAlpha,
+              );
           } else if (ground && !ground.isDestroyed()) {
             // One still building asks for frames, to pulse once it is ready.
             pulsing = true;
@@ -6045,7 +6665,7 @@ export function createCesiumDraw({
                 ground,
                 part.id,
                 baseColour(part, part.look.fill).withAlpha(
-                  pulseAlpha(part.pulse, now),
+                  pulseAlpha(part.pulse, now) * setAlpha,
                   scratchColour,
                 ),
               );
@@ -6055,7 +6675,7 @@ export function createCesiumDraw({
             if (line.isDestroyed() || !part.look.outline) continue;
             pulsing = true;
             const colour = baseColour(part, part.look.outline).withAlpha(
-              pulseAlpha(part.pulse, now),
+              pulseAlpha(part.pulse, now) * setAlpha,
             );
             styleMaterial(line.appearance.material).uniforms.color = colour;
             styleMaterial(line.depthFailAppearance.material).uniforms.color =
@@ -6068,7 +6688,7 @@ export function createCesiumDraw({
             outline.appearance.material.uniforms.color = baseColour(
               part,
               part.look.outline,
-            ).withAlpha(pulseAlpha(part.pulse, now));
+            ).withAlpha(pulseAlpha(part.pulse, now) * setAlpha);
           }
         }
     }
@@ -6426,7 +7046,11 @@ export function createCesiumDraw({
     host.add(outlines);
     const ground = groundFills(record, clamped, host);
     record.solidParts = solids;
-    if (!ground.length) return replaceHost(record, host);
+    if (!ground.length) {
+      replaceHost(record, host);
+      if (setAlphaOf(record) < 1) applySetAlpha(record);
+      return;
+    }
     replaceHost(
       record,
       collect(host, ground),
@@ -6436,6 +7060,7 @@ export function createCesiumDraw({
         (item) => item.show !== false && item.fill && !item.outlineOnly,
       ),
     );
+    if (setAlphaOf(record) < 1) applySetAlpha(record);
   }
 
   const modelSets = createModelSets({
@@ -6528,10 +7153,87 @@ export function createCesiumDraw({
           field(spec) {
             if (sets.has(spec?.id))
               throw new Error(`a set with id ${spec.id} is live`);
-            return fieldPart.field(spec);
+            if (
+              portDisposed ||
+              spec?.kind !== 'rasterShell' ||
+              typeof spec.id !== 'string'
+            )
+              return fieldPart.field(spec);
+            const baseAlpha = spec.alpha ?? 1;
+            const layerAlpha = prefixAlphaFor(spec.id);
+            const raw = fieldPart.field(
+              layerAlpha < 1
+                ? { ...spec, alpha: baseAlpha * layerAlpha }
+                : spec,
+            );
+            const entry = { id: spec.id, raw, baseAlpha, layerAlpha };
+            rasterFields.set(spec.id, entry);
+            return {
+              id: raw.id,
+              get show() {
+                return raw.show;
+              },
+              set show(value) {
+                raw.show = value;
+              },
+              update(patch = {}) {
+                if (patch && 'alpha' in patch) {
+                  entry.baseAlpha = patch.alpha ?? 1;
+                  raw.update({
+                    ...patch,
+                    alpha: entry.baseAlpha * entry.layerAlpha,
+                  });
+                  return;
+                }
+                raw.update(patch);
+              },
+              on: (event, cb) => raw.on(event, cb),
+              dispose() {
+                if (rasterFields.get(spec.id) === entry)
+                  rasterFields.delete(spec.id);
+                raw.dispose();
+              },
+            };
           },
         }
       : {}),
+    setPrefixAlpha(prefixes, alpha) {
+      const list = Array.isArray(prefixes)
+        ? prefixes.filter((p) => typeof p === 'string' && p.length > 0)
+        : typeof prefixes === 'string' && prefixes.length > 0
+          ? [prefixes]
+          : [];
+      if (list.length === 0) return false;
+      const next = clampUnit(alpha);
+      for (const prefix of list) {
+        if (next >= 1) prefixAlphas.delete(prefix);
+        else prefixAlphas.set(prefix, next);
+      }
+      let matched = false;
+      let changed = false;
+      for (const record of sets.values()) {
+        const id = record.spec?.id;
+        if (typeof id !== 'string') continue;
+        if (list.some((prefix) => id.startsWith(prefix))) matched = true;
+        const nextAlpha = prefixAlphaFor(id);
+        if (nextAlpha !== (record.prefixAlpha ?? 1)) {
+          record.prefixAlpha = nextAlpha;
+          applySetAlpha(record);
+          changed = true;
+        }
+      }
+      for (const entry of rasterFields.values()) {
+        if (list.some((prefix) => entry.id.startsWith(prefix))) matched = true;
+        const nextAlpha = prefixAlphaFor(entry.id);
+        if (nextAlpha !== entry.layerAlpha) {
+          entry.layerAlpha = nextAlpha;
+          entry.raw.update({ alpha: entry.baseAlpha * entry.layerAlpha });
+          changed = true;
+        }
+      }
+      if (changed) requestRender();
+      return matched;
+    },
     clampState,
     on(event, cb) {
       if (event !== 'clampState') return () => {};
@@ -6553,7 +7255,8 @@ export function createCesiumDraw({
           // they are; a set that cannot is rebuilt.
           const drawing = [];
           for (const [itemId, item] of record.items)
-            if (item.image?.atlas === id) drawing.push(itemId);
+            if ((item.image?.fallback ?? item.image)?.atlas === id)
+              drawing.push(itemId);
           const synced = syncIcons(record, drawing);
           if (!synced) record.rebuild();
           else if (synced === ICONS_CHANGED) setsVersion += 1;
@@ -6565,7 +7268,8 @@ export function createCesiumDraw({
       ? {
           views(id, sheet) {
             const layout = viewLayout(sheet);
-            if (viewSheets.has(id)) {
+            const existed = viewSheets.has(id);
+            if (existed) {
               for (const record of sets.values()) {
                 if (record.kind !== 'icons') continue;
                 for (const item of record.items.values())
@@ -6579,8 +7283,15 @@ export function createCesiumDraw({
                     );
               }
             }
-            viewSheets.set(id, Object.freeze({ image: sheet.image, layout }));
-            scene.requestRender();
+            viewSheets.set(
+              id,
+              Object.freeze({
+                image: sheet.image,
+                layout,
+                colour: sheet.colour === true,
+              }),
+            );
+            if (existed) scene.requestRender();
           },
         }
       : {}),
@@ -6688,6 +7399,8 @@ export function createCesiumDraw({
         silence(record);
       }
       sets.clear();
+      prefixAlphas.clear();
+      rasterFields.clear();
     },
   };
 }

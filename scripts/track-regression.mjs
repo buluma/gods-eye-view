@@ -345,6 +345,15 @@ async function main() {
         });
         return;
       }
+      // Worldwide counts stay local so these checks never warm provider caches.
+      if (url.origin === APP_ORIGIN && url.pathname === '/api/layer-counts') {
+        request.respond({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ now: Date.now(), counts: [], warming: [] }),
+        });
+        return;
+      }
       request.continue();
     });
 
@@ -472,6 +481,16 @@ async function main() {
             'OBJECT_NAME,OBJECT_ID,NORAD_CAT_ID,OBJECT_TYPE,OPS_STATUS_CODE,LAUNCH_DATE\n',
             { status: 200, headers: { 'Content-Type': 'text/csv' } },
           ));
+        }
+        // The classified group (amateur observers' element sets), stubbed so
+        // the run never reaches their server. It serves the same fixed
+        // catalog as the CelesTrak groups below: dedupe keeps the earlier
+        // tags, and a group left empty would count as failed and keep every
+        // refresh `partial`.
+        if (isAppRequest && url.pathname === '/api/satellites/classified') {
+          return Promise.resolve(new Response(window.__SYNTH.tle, {
+            status: 200, headers: { 'Content-Type': 'text/plain' },
+          }));
         }
         // CelesTrak TLE groups. Served from a fixed two-satellite catalog so
         // the satellite assertions are deterministic and the run never depends
@@ -1188,7 +1207,8 @@ async function main() {
       // alias opens Nearby while preserving the current mode and enabled layers.
       // ============================================================
       console.log('\nPanel === spoken — Nearby and voice use the same window');
-      const nearbyOpened = await evalPage(async () => {
+      const nearbyCenter = { lat: 30.27, lon: -97.74 };
+      const nearbyOpened = await evalPage(async ({ lat, lon }) => {
         const app = window.__godsEyeView;
         const manager = app.dataManager;
         await window.__gevVoiceCommands.runner('set_context_mode', { mode: 'off' });
@@ -1199,7 +1219,7 @@ async function main() {
         const Cesium = await import('/node_modules/cesium/Build/Cesium/index.js');
         app.viewer.camera.cancelFlight();
         app.viewer.camera.setView({
-          destination: Cesium.Cartesian3.fromDegrees(-97.74, 30.27, 40000),
+          destination: Cesium.Cartesian3.fromDegrees(lon, lat, 40000),
           orientation: { heading: 0, pitch: -Math.PI / 2, roll: 0 },
         });
         const enabledLayers = () => [...manager.layers.keys()]
@@ -1214,7 +1234,7 @@ async function main() {
           stateMode: state?.context?.mode ?? null,
           active: state?.context?.active ?? null,
         };
-      });
+      }, nearbyCenter);
       record(
         'context: contacts opens Nearby without changing layers or activating a mode',
         nearbyOpened.ok === true && nearbyOpened.mode === 'nearby'
@@ -1223,37 +1243,76 @@ async function main() {
           && JSON.stringify(nearbyOpened.before) === JSON.stringify(nearbyOpened.after),
         JSON.stringify(nearbyOpened),
       );
-      await page.waitForFunction(() => ['flights', 'military'].every((id) =>
-        document.querySelector(`.view-context .nearby-lists__layer[data-layer="${id}"] .nearby-lists__count`),
-      ), { timeout: 15000 });
+      // The settled view keeps the previous card figures during camera motion.
+      // Wait for the Austin footprint before comparing those figures with the store.
+      await page.waitForFunction(async ({ lat, lon }) => {
+        const { useEntityCardStore } = await import(`${window.__gevQaSourceBase}/ui/stores/entityCard.js`);
+        const store = useEntityCardStore();
+        const center = store.settledView?.center;
+        return !store.viewMoving && center
+          && Math.abs(center.lat - lat) < 0.02 && Math.abs(center.lon - lon) < 0.02
+          && ['flights', 'military'].every((id) =>
+            /\d/.test(document.querySelector(`.view-context .layer-card[data-layer="${id}"] .view-context__block-head strong`)?.textContent ?? ''),
+          );
+      }, { timeout: 15000 }, nearbyCenter);
       const panelVsSpoken = await evalPage(async () => {
         const { useEntityCardStore } = await import(`${window.__gevQaSourceBase}/ui/stores/entityCard.js`);
-        const { contextRadiusKm } = await import(`${window.__gevQaSourceBase}/ui/contextRadius.js`);
+        const { contextRadiusKm, overheadRangeKm } = await import(`${window.__gevQaSourceBase}/ui/contextRadius.js`);
         const store = useEntityCardStore();
         const center = store.view?.center;
         const km = contextRadiusKm.value;
-        const counts = ['flights', 'military'].map((id) => Number(
-          document.querySelector(`.view-context .nearby-lists__layer[data-layer="${id}"] .nearby-lists__count`)
-            ?.textContent.replace(/[^0-9]/g, ''),
-        ));
+        // The panel's answer over the voice query's own area: each layer's
+        // count within the Context radius of the view centre, as a card for a
+        // place there would show it. The rendered head counts (in view) cover
+        // a different area: the gate needs them shown and positive, and does
+        // not compare them with the spoken count.
+        const groups = store.nearbyLayers(center?.lat, center?.lon, {
+          radiusKm: km,
+          onlyLayers: ['flights', 'military'],
+        });
+        const counts = ['flights', 'military'].map((id) =>
+          groups.find((group) => group.layerId === id)?.count ?? null);
+        const headGroups = store.inspectorGroups(['flights', 'military'], {
+          list: true,
+          overheadRadius: overheadRangeKm.value,
+        });
+        const headSource = ['flights', 'military'].map((id) => {
+          const group = headGroups.find((row) => row.layerId === id);
+          return group ? group.count + (group.overhead?.count ?? 0) : null;
+        });
+        const inView = ['flights', 'military'].map((id) => Number(document
+          .querySelector(`.view-context .layer-card[data-layer="${id}"] .view-context__block-head strong`)
+          ?.textContent.replace(/[^0-9]/g, '')));
+        // Sample the scope labels with the figures, before the async voice query.
+        const scopes = ['flights', 'military'].map((id) =>
+          document.querySelector(`.view-context .layer-card[data-layer="${id}"] .layer-card__scope`)?.textContent ?? null);
         const spoken = await window.__gevVoiceCommands.runner('analyst_query', {
           layers: ['flights', 'military'],
           scope: { kind: 'radius', center, km },
         });
         return {
-          center, km, counts,
+          center, km, counts, inView, headSource,
+          scopes,
           panelAircraft: counts.reduce((total, count) => total + count, 0),
           spokenOk: spoken?.ok,
           spokenCount: spoken?.count ?? null,
+          spokenScope: spoken?.scopeLabel ?? null,
+          spokenItems: (spoken?.items ?? []).map((item) => item.id ?? item.label ?? null),
           selected: store.card?.key ?? null,
         };
       });
       record(
-        'panel===spoken: rendered Nearby and voice aircraft counts agree',
+        'panel===spoken: Context-radius counts and the voice count agree, head counts shown',
         panelVsSpoken.spokenOk === true
           && panelVsSpoken.counts.every((count) => Number.isFinite(count) && count > 0)
+          && panelVsSpoken.inView.every((count) => Number.isFinite(count) && count > 0)
           && panelVsSpoken.spokenCount === panelVsSpoken.panelAircraft
           && panelVsSpoken.selected === null,
+        JSON.stringify(panelVsSpoken),
+      );
+      record(
+        'panel: each layer card head count equals its In view plus Overhead count',
+        panelVsSpoken.inView.every((n, index) => n === panelVsSpoken.headSource[index]),
         JSON.stringify(panelVsSpoken),
       );
 
@@ -3398,6 +3457,14 @@ async function main() {
       skip('display-floor: drift clamp (harness could not seed the shared floor cache)',
         'the identity probe above failed — assertions would be meaningless');
     } else {
+      // The airborne control overlaps the grounded sprite on screen. Keep both
+      // eligible to draw so this exercises the fleet height clamp on a visible row.
+      const priorOverlap = await evalPage(() => {
+        const tuning = window.__gevFlightThinTuning;
+        const { overlap } = tuning.get();
+        tuning.set({ overlap: 0 });
+        return overlap;
+      });
       const dfDrift = await evalPage(async (lat, lon) => {
         const v = window.__godsEyeView.viewer;
         const fl = window.__godsEyeView.dataManager.layers.get('flights').module;
@@ -3418,7 +3485,7 @@ async function main() {
         await window.__dfSettle(400);
 
         const bb = window.__dfFindBB(icao);
-        if (!bb) return { error: `${icao} billboard missing` };
+        if (!bb?.show) return { error: `${icao} billboard is not visible` };
         const d0 = window.__dfCarto(bb.position);
         const driftedCells = cell(d0.lat) !== cell(lat) || cell(d0.lon) !== cell(lon);
         const driftM = Math.hypot((d0.lat - lat) * 111320,
@@ -3442,7 +3509,7 @@ async function main() {
           await window.__dfSettle(250);
           bb2 = window.__dfFindBB(icao);
           d1 = bb2 ? window.__dfCarto(bb2.position) : null;
-        } while (Date.now() < clampDeadline && (!d1 || d1.h < seeded + 1));
+        } while (Date.now() < clampDeadline && (!bb2?.show || !d1 || d1.h < seeded + 1));
         const air = window.__dfFindBB(airIcao);
         const a1 = air ? window.__dfCarto(air.position) : null;
         return {
@@ -3453,15 +3520,18 @@ async function main() {
           fixCellMesh: gf.cachedMeshFloor(lat, lon),
           fixCellFloor: gf.cachedGroundFloor(lat, lon),
           airborneH: a1 ? a1.h : null,
-          airborneFound: !!air,
+          groundedVisible: bb2?.show === true,
+          airborneVisible: air?.show === true,
         };
-      }, DF_LAT, DF_LON);
+      }, DF_LAT, DF_LON).finally(() => evalPage((overlap) => {
+        window.__gevFlightThinTuning.set({ overlap });
+      }, priorOverlap));
 
       record('display-floor: the displayed position really has drifted off the fix cell',
         dfDrift.driftedCells === true,
         dfDrift.error || `displayed ${Number(dfDrift.driftM).toFixed(0)} m from the fix (render delay × taxi speed)`);
 
-      const clampOk = Number.isFinite(dfDrift.afterH) && Number.isFinite(dfDrift.floorUnderSprite)
+      const clampOk = dfDrift.groundedVisible && Number.isFinite(dfDrift.afterH) && Number.isFinite(dfDrift.floorUnderSprite)
         && dfDrift.afterH >= dfDrift.floorUnderSprite + DISPLAY_FLOOR_LIFT_M - 0.5;
       record('display-floor: a grounded sprite never renders below the cell it drifted onto',
         clampOk,
@@ -3478,7 +3548,7 @@ async function main() {
       // Grounded-only: an AIRBORNE contact drifting over the same seeded cells
       // keeps its reported altitude — the fix-time clamp owns airborne heights.
       record('display-floor: an AIRBORNE contact over the same cells is not lifted',
-        dfDrift.airborneFound === true && Number.isFinite(dfDrift.airborneH)
+        dfDrift.airborneVisible === true && Number.isFinite(dfDrift.airborneH)
           && dfDrift.airborneH < dfDrift.seeded - 10,
         `airborne renders at ${Number(dfDrift.airborneH).toFixed(1)} m (seeded floor ${Number(dfDrift.seeded).toFixed(1)} m)`);
 

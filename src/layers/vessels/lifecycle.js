@@ -1,4 +1,9 @@
+import { createAircraftOverlapThinner } from '../../data/aircraftThinning.js';
 import { VESSEL_OVERLAY_SOURCE_ID } from '../../data/vesselLabels.js';
+import {
+  clearSpotlightLayerCount,
+  subscribeSpotlight,
+} from '../../data/spotlight.js';
 import { msg, t } from '../../i18n/index.js';
 import { findCamera } from '../../render/rendererOf.js';
 import { AIS_FIRST_CONNECT_GRACE_MS, AIS_HEALTHY_STATUSES } from './policy.js';
@@ -96,6 +101,7 @@ export function createLifecycle({ vesselState, services, parts: components }) {
     state.feed.error = null;
     state.feed.loadingLabel = '';
     state.feed.lastUpdate = null;
+    state.feed.loadedCountArea = undefined;
     state.feed.count = 0;
     vesselState.categoryCounts = new Map();
     state.feed.newestPositionAt = null;
@@ -110,6 +116,9 @@ export function createLifecycle({ vesselState, services, parts: components }) {
     state.feed.firstConnectDeadline = null;
     state.feed.firstConnectTimer = null;
     state.feed.abort = null;
+    state.feed.lastArea = null;
+    state.feed.appliedArea = undefined;
+    state.feed.appliedAtMs = null;
     state.icons = null;
     if (services.placement)
       for (const id of state.records.byId.keys()) services.placement.forget(id);
@@ -196,7 +205,15 @@ export function createLifecycle({ vesselState, services, parts: components }) {
       if (camera)
         state.feed.removeViewListener = camera.on('moveEnd', () => {
           components.ingestion.refreshIfMoved(activeViewer);
+          components.rendering.updateVisibility(true);
         });
+      // Vessels are drawn on the surface the globe shows: at 0 on a flat one.
+      components.tracking.watchSurface(activeViewer);
+      if (!vesselState._spotlightUnsub) {
+        vesselState._spotlightUnsub = subscribeSpotlight(() => {
+          if (state.feed.enabled) components.rendering.updateVisibility(true);
+        });
+      }
       vesselState.timeline?.start();
       return components.ingestion.loadLivePositions(activeViewer);
     },
@@ -204,6 +221,15 @@ export function createLifecycle({ vesselState, services, parts: components }) {
     disable() {
       vesselState.timeline?.stop();
       removeViewListener();
+      components.tracking.unwatchSurface();
+      if (vesselState._spotlightUnsub) {
+        vesselState._spotlightUnsub();
+        vesselState._spotlightUnsub = null;
+      }
+      clearSpotlightLayerCount('ais-live-vessels');
+      vesselState._thinner.begin(0);
+      vesselState._thinner.clear();
+      vesselState._thinHigh = false;
       state.feed.enabled = false;
       components.rendering.forgetStationGround();
       invalidateAisSession();
@@ -224,9 +250,54 @@ export function createLifecycle({ vesselState, services, parts: components }) {
       state.feed.loadingLabel = '';
     },
 
+    /**
+     * Reclaim cached vessel records, GPU icon collections, and 3D fleet models
+     * while the layer is disabled (invoked by Smart Layers on constrained
+     * retirement). Preserves `state.viewer` and runtime listeners so the next
+     * `enable()` re-hydrates cleanly.
+     */
+    releaseMemory() {
+      if (state.feed.enabled) return false;
+      components.rendering.resetRecordVisuals();
+      components.rendering.disposeCollections();
+      components.rendering.destroyModels();
+      vesselState._thinner.clear();
+      vesselState._thinner = createAircraftOverlapThinner();
+      vesselState._thinningHashes.clear();
+      if (services.placement) {
+        for (const id of state.records.byId.keys())
+          services.placement.forget(id);
+      }
+      state.records.all = [];
+      state.records.byId = new Map();
+      state.records.unkeyed = [];
+      vesselState.categoryCounts = new Map();
+      state.feed.loaded = false;
+      state.feed.count = 0;
+      state.feed.rawRowCount = 0;
+      state.feed.acceptedRowCount = 0;
+      state.feed.lastUpdate = null;
+      state.feed.loadedCountArea = undefined;
+      state.feed.lastArea = null;
+      state.feed.appliedArea = undefined;
+      state.feed.appliedAtMs = null;
+      state.icons = null;
+      return true;
+    },
+
     destroy(viewer) {
       vesselState.timeline?.stop();
       removeViewListener();
+      components.tracking.unwatchSurface();
+      if (vesselState._spotlightUnsub) {
+        vesselState._spotlightUnsub();
+        vesselState._spotlightUnsub = null;
+      }
+      clearSpotlightLayerCount('ais-live-vessels');
+      vesselState._thinner.begin(0);
+      vesselState._thinner.clear();
+      vesselState._thinHigh = false;
+      vesselState._thinningHashes.clear();
       const activeViewer = viewer || state.viewer;
       invalidateAisSession();
       releaseContinuousRender('ais-vessels');

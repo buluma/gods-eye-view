@@ -12,10 +12,15 @@ import {
   mergeAircraftTimelineFixes,
   recordsGeoid,
 } from '../../data/timelineHistory.js';
+import {
+  fixesToFloor,
+  settleTimelineRecord,
+  unsettleTimelineRecord,
+} from '../../data/timelineRecord.js';
 import { POSITION_HISTORY_LIMIT } from '../flights/recordPolicy.js';
-import { followsClock } from './policy.js';
+import { followsClock, writeTimelineState } from './policy.js';
 import { newestReport, pushReport } from '../../data/aircraftMotionRegime.js';
-import { observeLiveAircraft } from '../flights/placed.js';
+import { askTrackedGround, observeLiveAircraft } from '../flights/placed.js';
 
 /**
  * Note how late each report in a live snapshot is, and aim the display delay
@@ -52,6 +57,7 @@ export function createMilitarySnapshotRenderer({
   motion,
   icons,
   queries,
+  timelineRecords = null,
 }) {
   const { warmGroundFloor, cachedGroundFloor } = groundFloor;
   const { registerMilitaryIcaos } = militaryRegistry;
@@ -84,28 +90,42 @@ export function createMilitarySnapshotRenderer({
     // the loop (low airborne contacts only), batch-resolved once after it.
     // Never a fetch inside the loop.
     const _floorWarmPoints = [];
+    // Where the camera is: only floors near it, its height counted, are asked
+    // for (floorNearEye); from a whole-globe view none is.
+    const pose = findCamera(flightState._viewer)?.pose() ?? null;
+    const hasSubpoint =
+      Number.isFinite(pose?.lat) && Number.isFinite(pose?.lon);
+    const viewerHeightKm = Number.isFinite(pose?.height)
+      ? pose.height / 1000
+      : 0;
 
     for (const aircraft of snapshot.records) {
       const icao24 = aircraft.id;
 
       currentIcaos.add(icao24);
-      const { prevMeta, meta, groundFlipped, fixEpochMs } = records.receive(
-        aircraft,
-        {
-          observedAtMs: receiptNowMs,
-          floorWarmPoints: _floorWarmPoints,
-          modelOwnsVisual: aircraft.onGround
-            ? rendering._modelOwnsVisual(icao24)
-            : false,
-          followsClock: followsClock(flightState),
-        },
-      );
+      const shownOnGround = unsettleTimelineRecord(flightState, icao24);
+      const ownFloor =
+        followsClock(flightState) &&
+        Boolean(aircraft.fixes) &&
+        timelineRecords?.floors(icao24) === true;
+      const { prevMeta, meta, fixEpochMs } = records.receive(aircraft, {
+        observedAtMs: receiptNowMs,
+        floorWarmPoints: _floorWarmPoints,
+        viewerLatDeg: hasSubpoint ? pose.lat : null,
+        viewerLonDeg: hasSubpoint ? pose.lon : null,
+        viewerHeightKm,
+        trackedId: flightState._trackedIcao,
+        modelOwnsVisual: aircraft.onGround
+          ? rendering._modelOwnsVisual(icao24)
+          : false,
+        followsClock: followsClock(flightState),
+        ownFloor,
+      });
       const position = fromDegrees(
         meta.rawLon,
         meta.rawLat,
         meta.renderAltitudeM,
       );
-      if (groundFlipped) flightState._groundSnap.forget(icao24);
       const isTracked = icao24 === flightState._trackedIcao;
 
       // Following the clock, a record may carry its own track around the
@@ -121,6 +141,21 @@ export function createMilitarySnapshotRenderer({
             { geoidHeight: recordsGeoid(records) },
           )
         : null;
+      // The record is the snapshot's moment; it is shown at the clock's.
+      if (timelineHistory) {
+        flightState._positionHistory.set(icao24, timelineHistory);
+        // Drawn close, it stands on the ground under each of its fixes.
+        if (ownFloor) {
+          timelineRecords.floor(icao24);
+          _floorWarmPoints.push(
+            ...fixesToFloor(timelineHistory, flightState.now()),
+          );
+        }
+        settleTimelineRecord(flightState, icao24, writeTimelineState);
+      }
+      const groundFlipped =
+        shownOnGround !== null && shownOnGround !== (meta.onGround === true);
+      if (groundFlipped) flightState._groundSnap.forget(icao24);
       // A host-supplied placement, if any, is told every fix as taken.
       observeLiveAircraft(
         flightState,
@@ -144,7 +179,6 @@ export function createMilitarySnapshotRenderer({
               onGround: entry.onGround,
               track: entry.track,
             });
-        flightState._positionHistory.set(icao24, timelineHistory);
         meta.turnRateDps = 0;
       } else {
         // Append to position history stamped with the FEED's fix epoch.
@@ -264,6 +298,10 @@ export function createMilitarySnapshotRenderer({
 
       // If this is the tracked aircraft, update label text
       // (position updates automatically via dead-reckoning CallbackProperty)
+      // The ground under the tracked aircraft's new report is asked for on
+      // its own, not behind every other contact's cells in this poll's batch:
+      // until it is known, only the ground last known under it keeps it up.
+      if (isTracked) askTrackedGround(flightState, groundFloor, meta);
       if (isTracked && flightState._trackedEntity) {
         tracking._updateTrackedLabelModel(icao24);
       }
@@ -274,9 +312,6 @@ export function createMilitarySnapshotRenderer({
     // cells: cold ones to the DEM warm, and ones the mesh can lift to the
     // sampler, a few ahead of the contacts'. It is floored again on what they
     // found.
-    const pose = findCamera(flightState._viewer)?.pose() ?? null;
-    const hasSubpoint =
-      Number.isFinite(pose?.lat) && Number.isFinite(pose?.lon);
     const viewerLat = hasSubpoint ? pose.lat : undefined;
     const viewerLon = hasSubpoint ? pose.lon : undefined;
     const floorBatch = tracking._floorBatch(

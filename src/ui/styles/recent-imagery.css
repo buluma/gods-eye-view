@@ -1,5 +1,6 @@
 /* The Recent Imagery readout scrolls within its Context list. */
 #context-list-recent-imagery [hidden],
+.recent-imagery-readout [hidden],
 #recent-imagery-split-line[hidden] {
   display: none !important;
 }
@@ -52,6 +53,11 @@
 }
 .recent-imagery-readout .ri-actions-row .data-toggle-chip {
   height: 22px;
+}
+
+/* A workflow run's readout has no place buttons: no row either. */
+.recent-imagery-readout .ri-actions-row[hidden] {
+  display: none;
 }
 
 /* 2 and 3b. One-line notice and hint: always there, empty or not. */
@@ -130,7 +136,22 @@
     border-color var(--transition-fast),
     background-color var(--transition-fast);
 }
+/* Keep the 10 m size guidance on one line. */
+.recent-imagery-readout .ri-narrow-row {
+  margin-block: 2px;
+  padding: 6px 8px;
+  border: 1px dashed rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  color: var(--text-secondary);
+  opacity: 0.6;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .recent-imagery-readout .ri-card-open {
+  /* Its own surface, wherever the readout shows (its list or Inspect). */
+  background: none;
+  border: 0;
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr);
   grid-template-rows: 13px 11px 11px;
@@ -139,6 +160,9 @@
   align-items: center;
   min-width: 0;
   padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
   color: inherit;
   text-align: start;
 }
@@ -221,6 +245,65 @@
   line-height: 11px;
   letter-spacing: 0;
   color: var(--text-dim);
+}
+/* A day's cloud figure and bar: the run's layout shows them, in place of
+   the cloud line. */
+.recent-imagery-readout .ri-card-cloudpct,
+.recent-imagery-readout .ri-card-cloudbar {
+  display: none;
+}
+.recent-imagery-readout .ri-card-cloudpct {
+  font-size: 9.6px;
+  line-height: 13px;
+  color: var(--text-secondary);
+}
+.recent-imagery-readout .ri-card-cloudbar {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.12);
+}
+.recent-imagery-readout .ri-card-cloudbar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: rgba(201, 206, 211, 0.85);
+}
+/* A section's label in a run (Satellites, Days, Compare, On the map), as
+   Context's section labels. */
+.recent-imagery-readout .ri-label {
+  margin: 0.35rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(199, 214, 222, 0.7);
+}
+.recent-imagery-readout .ri-selection > .ri-label {
+  grid-column: 1 / -1;
+}
+.recent-imagery-readout .ri-days-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.recent-imagery-readout .ri-day-view {
+  display: flex;
+  flex: none;
+}
+.recent-imagery-readout .ri-day-view .gev-segment {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 20px;
+  min-height: 0;
+  padding: 0;
+}
+.recent-imagery-readout .ri-day-view .ui-icon {
+  font-size: 14px;
 }
 .recent-imagery-readout .ri-card-chips {
   display: grid;
